@@ -35,8 +35,10 @@ export function AuthProvider({ children }) {
 
   const saveSession = useCallback((sessionUser, canonicalRoleKey, { preserveReadState = false } = {}) => {
     sessionRequests.current.invalidate();
-    if (!preserveReadState) clearAuthenticatedReadState();
-    resetWebTelemetryState();
+    if (!preserveReadState) {
+      clearAuthenticatedReadState();
+      resetWebTelemetryState();
+    }
     setUser(sessionUser);
     setRoleKey(canonicalRoleKey);
     setSessionExpiredNotice('');

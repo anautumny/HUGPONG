@@ -32,6 +32,7 @@ export function createChangeStream({ connect, onChange, onUnauthorized = () => {
         retryAfterMs = /^\d+(?:\.\d+)?$/.test(String(value || '')) ? Number(value) * 1000 : Math.max(0, Date.parse(value) - Date.now()) || 0;
       }
       if (!response.ok || !response.body?.getReader) throw new Error('Change stream unavailable.');
+      const connectedAt = Date.now();
       reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
@@ -39,7 +40,9 @@ export function createChangeStream({ connect, onChange, onUnauthorized = () => {
         const { done, value } = await reader.read();
         if (done) break;
         touch();
-        attempt = 0;
+        // An opening reset followed by EOF is still a failed connection. Only
+        // sustained streams restore fast retries, avoiding idle auth/read storms.
+        if (Date.now() - connectedAt >= 45000) attempt = 0;
         buffer += decoder.decode(value, { stream: true }).replace(/\r/g, '');
         if (buffer.length > 65536) throw new Error('Invalid change stream frame.');
         let end;

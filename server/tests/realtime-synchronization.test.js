@@ -591,8 +591,10 @@ test('Android local log mutations refresh the dependent field graph without relo
 
 test('Web dashboard telemetry changes fetch only the affected tile', async t => {
   const requests = [], updates = [];
+  let clock = 100000;
   const runtime = webRuntime(async url => { requests.push(url); return { ok: true, json: async () => ({ success: true,
     data: url === '/api/terminal-diagnostics' ? { subjects: [] } : [] }) }; }, {
+    Date: class extends Date { static now() { return clock; } },
     ROLE_KEYS: { SUPER_ADMIN: 'superadmin', SRA_ADMIN: 'admin', FARM_MANAGER: 'manager' },
     sortNewestFirst: rows => rows, sortOperationsNewestFirst: rows => rows, sortCropYearsNewestFirst: rows => rows, uniqueRecordsById: rows => rows
   });
@@ -601,9 +603,80 @@ test('Web dashboard telemetry changes fetch only the affected tile', async t => 
   const stop = runtime.subscribeToDashboardData({ roleKey: 'manager', user: { employeeId: 'FM-1' }, onUpdate: value => updates.push(value) });
   t.after(stop); await until(() => updates.length === 1);
   const before = requests.length;
+  clock += 11 * 60 * 1000;
   runtime.invalidateAuthenticatedResources(['terminal-diagnostics']);
   await until(() => updates.length === 2);
   assert.deepEqual(requests.slice(before), ['/api/terminal-diagnostics']);
+});
+
+test('all Web dashboards refresh only affected data after cache expiry and fully reload on scope/reset/focus', async t => {
+  for (const roleKey of ['manager', 'admin', 'superadmin']) {
+    const requests = [], updates = [];
+    let clock = 100000, version = 1;
+    const runtime = webRuntime(async url => {
+      requests.push(url);
+      const data = url === '/api/terminal-diagnostics' ? { subjects: [{ id: `DEVICE-${version}` }] }
+        : url === '/api/system-diagnostics' ? { version }
+        : url === '/api/fields' ? [{ id: `FIELD-${version}` }]
+        : url === '/api/prices?limit=2' ? [{ id: `PRICE-${version}` }] : [];
+      return { ok: true, json: async () => ({ success: true, data }) };
+    }, { Date: class extends Date { static now() { return clock; } },
+      ROLE_KEYS: { SUPER_ADMIN: 'superadmin', SRA_ADMIN: 'admin', FARM_MANAGER: 'manager' },
+      sortNewestFirst: rows => rows, sortOperationsNewestFirst: rows => rows, sortCropYearsNewestFirst: rows => rows, uniqueRecordsById: rows => rows });
+    for (const entity of ['Price', 'Field', 'BlockFarm', 'Operation', 'Report', 'Ticket']) runtime[`from${entity}`] = (id, row) => ({ ...row, id });
+    vm.runInContext(read('web/react-app/src/services/dashboardService.js').replace(/^import[\s\S]*?;\r?$/gm, '').replace(/export /g, ''), runtime);
+    const stop = runtime.subscribeToDashboardData({ roleKey, user: { employeeId: 'OWNER-1' }, onUpdate: value => updates.push(value) });
+    t.after(stop); await until(() => updates.length === 1);
+    const initialPaths = [...requests].sort();
+    let before = requests.length, expectedUpdates = updates.length;
+    clock += 11 * 60 * 1000; version++;
+    const resource = roleKey === 'admin' ? 'prices' : 'terminal-diagnostics';
+    runtime.invalidateAuthenticatedResources([resource]);
+    await until(() => updates.length > expectedUpdates);
+    assert.deepEqual(requests.slice(before), [roleKey === 'admin' ? '/api/prices?limit=2' : '/api/terminal-diagnostics'], roleKey);
+    if (roleKey !== 'superadmin') assert.equal(updates.at(-1).fields[0].id, 'FIELD-1', 'unaffected loaded snapshot remains visible');
+    for (const boundary of ['session', 'reset', 'account', 'focus', 'reconnect']) {
+      before = requests.length; expectedUpdates = updates.length;
+      clock += 11 * 60 * 1000; version++;
+      if (boundary === 'session') runtime.invalidateAuthenticatedResources(['session']);
+      if (boundary === 'reset') runtime.invalidateAuthenticatedResources([]);
+      if (boundary === 'account') { runtime.clearAuthenticatedReadState(); runtime.invalidateAuthenticatedResources([resource]); }
+      if (boundary === 'focus') runtime.window.dispatchEvent(new Event('focus'));
+      if (boundary === 'reconnect') runtime.announceConnectionRestored();
+      await until(() => updates.length > expectedUpdates);
+      assert.deepEqual(requests.slice(before).sort(), initialPaths, `${roleKey}: ${boundary} must refresh every source`);
+      if (roleKey !== 'superadmin') assert.equal(updates.at(-1).fields[0].id, `FIELD-${version}`);
+    }
+    if (roleKey === 'superadmin') {
+      before = requests.length; expectedUpdates = updates.length; version++;
+      clock += 11 * 60 * 1000;
+      runtime.invalidateAuthenticatedResources(['system-diagnostics']);
+      await until(() => updates.length > expectedUpdates);
+      assert.deepEqual(requests.slice(before), ['/api/system-diagnostics']);
+      assert.equal(updates.at(-1).systemDiagnostics.version, version);
+    }
+    stop();
+  }
+});
+
+test('selective Web dashboard reads preserve coherent field groups and never hide failed sources', async () => {
+  const runtime = webRuntime(async () => assert.fail('This fixture must not contact the network.'));
+  const previous = new Map(), calls = [];
+  const resources = ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'terminal-diagnostics'];
+  const requests = resources.map(resource => async () => { calls.push(resource); return { data: [resource] }; });
+  const options = { resourceNames: resources, groups: [[1, 2, 3, 4]] };
+  await runtime.settleResourceReads(requests, previous, options);
+  calls.length = 0;
+  await runtime.settleResourceReads(requests, previous, { ...options, changedResources: ['fields'] });
+  assert.deepEqual(calls.sort(), ['fields', 'block-farms', 'crop-cycles', 'logs'].sort());
+  calls.length = 0;
+  const failing = [...requests]; failing[1] = async () => { throw new Error('Temporary field outage'); };
+  const partial = await runtime.settleResourceReads(failing, previous, { ...options, changedResources: ['fields'] });
+  assert.ok(partial.refreshError);
+  assert.equal(partial.values[1].data[0], 'fields', 'retain the last coherent snapshot');
+  calls.length = 0;
+  await runtime.settleResourceReads(requests, previous, { ...options, changedResources: ['terminal-diagnostics'] });
+  assert.deepEqual(calls.sort(), ['fields', 'block-farms', 'crop-cycles', 'logs', 'terminal-diagnostics'].sort(), 'failed sources still retry during an unrelated event');
 });
 
 test('Android notification queries do not trigger refresh; business mutations still do', async () => {
@@ -667,7 +740,7 @@ test('Web and Android stream parser implementations stay identical and ignore he
   assert.equal(events[0].resources[0], 'fields');
 });
 
-function mobileRuntime(role = ROLES.MEMBER_FARMER, requestOverride) {
+function mobileRuntime(role = ROLES.MEMBER_FARMER, requestOverride, { immediateNetwork = false } = {}) {
   let onChange, appChange, networkChange, mutationChange;
   let online = true;
   const requests = [];
@@ -691,7 +764,7 @@ function mobileRuntime(role = ROLES.MEMBER_FARMER, requestOverride) {
     getNetworkStatus: () => online, getOutboxQueue: () => queue, getOutboxCount: () => queue.length,
     getPendingSyncCount: () => queue.length, notify: () => { context.notifications++; }, notifications: 0,
     AppState: { currentState: 'active', addEventListener: (_name, callback) => { appChange = callback; return { remove() {} }; } },
-    subscribeToNetwork: callback => { networkChange = callback; return () => {}; },
+    subscribeToNetwork: callback => { networkChange = callback; if (immediateNetwork) callback(online); return () => {}; },
     subscribeToServerMutations: callback => { mutationChange = callback; return () => {}; }, setServerReadRevision() {},
     startRealtimeSync: callback => { onChange = callback; return () => {}; },
     normalizeSessionUser: value => value,
@@ -722,6 +795,21 @@ function mobileRuntime(role = ROLES.MEMBER_FARMER, requestOverride) {
   return { context, data, queue, requests, stop, change: event => onChange(event), mutation: path => mutationChange(path),
     network(value) { online = value; networkChange(value); }, app(value) { appChange(value); } };
 }
+
+test('Android initial online subscription and repeated online reports do not reload the full replica', async t => {
+  const device = mobileRuntime(ROLES.FARM_MANAGER, undefined, { immediateNetwork: true });
+  t.after(device.stop);
+  await device.stop.initialRefresh;
+  assert.equal(device.requests.filter(url => url === '/api/fields').length, 1);
+  assert.equal(device.requests.filter(url => url === '/auth/session').length, 1);
+  const before = device.requests.length;
+  device.network(true); device.network(true);
+  await tick();
+  assert.equal(device.requests.length, before, 'unchanged connectivity is not a recovery event');
+  device.network(false); device.network(true);
+  await until(() => device.requests.filter(url => url === '/api/fields').length === 2);
+  assert.ok(device.requests.slice(before).includes('/auth/session'), 'real recovery still revalidates the account');
+});
 
 test('Android deferred refresh preserves safe HTTP diagnostics without leaking server payloads or credentials', async t => {
   const failure = Object.assign(new Error('Bearer PRIVATE-TOKEN secret server payload'), {

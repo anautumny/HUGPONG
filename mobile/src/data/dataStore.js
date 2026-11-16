@@ -2730,6 +2730,7 @@ export const listenToCloudSync = () => {
   let fullRefreshQueued = false;
   let refreshGeneration = 0;
   let appState = AppState.currentState;
+  let networkOnline = getNetworkStatus();
   let appStateSubscription = null;
   let lastSuccessfulRefreshAt = 0;
   const startingUserId = String(CURRENT_SESSION?.employeeId || CURRENT_SESSION?.id || '').trim();
@@ -3199,10 +3200,14 @@ export const listenToCloudSync = () => {
     }
   };
   unsubscribeNetwork = subscribeToNetwork(online => {
+    const reconnected = online && !networkOnline;
+    networkOnline = online;
     if (!online) { stopStream?.(); stopStream = null; }
     else {
       resumeStream();
-      void refresh({ force: true, extended: true, session: true });
+      // The subscription immediately reports current connectivity. Startup
+      // already loads the replica; only an actual recovery needs another load.
+      if (reconnected) void refresh({ force: true, extended: true, session: true });
     }
   });
   unsubscribeMutations = subscribeToServerMutations(path => {

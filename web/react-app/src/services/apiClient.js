@@ -464,11 +464,12 @@ export function subscribeToAuthenticatedLoader(load, {
   let retryAttempt = 0;
   let retryNotBefore = 0;
   let cooldownInvalidated = false;
+  let lastLoadGeneration = authenticatedReadGeneration;
 
-  const refresh = async ({ force = false, retryOnly = false } = {}) => {
+  const refresh = async ({ force = false, retryOnly = false, changedResources = null } = {}) => {
     if (!active) return;
     if (Date.now() < retryNotBefore) { cooldownInvalidated ||= !retryOnly; return; }
-    if (cooldownInvalidated) { retryOnly = false; cooldownInvalidated = false; }
+    if (cooldownInvalidated) { retryOnly = false; changedResources = null; cooldownInvalidated = false; }
     if (inFlight) {
       if (force) forcedRefreshQueued = true;
       return;
@@ -476,8 +477,14 @@ export function subscribeToAuthenticatedLoader(load, {
     inFlight = true;
     clearTimeout(errorRetryTimer);
     const generation = authenticatedReadGeneration;
+    if (generation !== lastLoadGeneration) {
+      // Previous endpoint values belong to the earlier authentication scope.
+      retryOnly = false;
+      changedResources = null;
+      lastLoadGeneration = generation;
+    }
     try {
-      const value = await load({ force, retryOnly });
+      const value = await load({ force, retryOnly, changedResources });
       if (active && generation === authenticatedReadGeneration && !forcedRefreshQueued && typeof onData === 'function' && value?.refreshError) onData(value);
       if (value?.refreshError) throw value.refreshError;
       lastSuccessfulRefreshAt = Date.now();
@@ -510,7 +517,8 @@ export function subscribeToAuthenticatedLoader(load, {
     if (canRefreshInBackground() && (retryAttempt > 0 || Date.now() - lastSuccessfulRefreshAt >= FOCUS_REFRESH_MIN_AGE_MS)) refresh({ force: retryAttempt > 0 });
   };
   const handleMutation = event => {
-    if (!resources.length || mutationAffects(event, resources)) refresh({ force: true });
+    if (!resources.length || mutationAffects(event, resources)) refresh({ force: true,
+      changedResources: event?.detail?.all ? null : event?.detail?.resources || null });
   };
   const handleConnectionRestored = () => refresh({ force: true });
   if (typeof window !== 'undefined') {
@@ -537,9 +545,20 @@ export function captureAuthenticatedContext() {
   return () => generation === authenticatedReadGeneration;
 }
 
-export async function settleResourceReads(requests, previous, { retryOnly = false, groups = [] } = {}) {
+export async function settleResourceReads(requests, previous, {
+  retryOnly = false, groups = [], changedResources = null, resourceNames = []
+} = {}) {
+  // Mounted dashboards already own a snapshot. Resource events refresh only
+  // changed tiles, even after the navigation cache expires. Cold loads, focus,
+  // reconnects, session changes and unknown resets still revalidate everything.
+  const selective = Array.isArray(changedResources) && changedResources.length > 0
+    && !changedResources.includes('session') && resourceNames.length === requests.length;
+  const required = new Set(requests.flatMap((_request, index) =>
+    !previous.has(index) || previous.failed?.has(index)
+      || (!retryOnly && (!selective || changedResources.includes(resourceNames[index]))) ? [index] : []));
+  for (const group of groups) if (group.some(index => required.has(index))) group.forEach(index => required.add(index));
   const outcomes = await Promise.allSettled(requests.map((request, index) => {
-    if (retryOnly && previous.has(index) && !previous.failed?.has(index)) return previous.get(index);
+    if (!required.has(index)) return previous.get(index);
     return typeof request === 'function' ? Promise.resolve().then(request) : request;
   }));
   const failures = outcomes.filter(result => result.status === 'rejected').map(result => result.reason);

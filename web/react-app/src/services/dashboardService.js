@@ -78,14 +78,15 @@ async function readRecentOperations(force) {
 
 export function subscribeToDashboardData({ roleKey, user, onUpdate, onError }) {
   const previous = new Map();
-  return subscribeToAuthenticatedLoader(async ({ force, retryOnly }) => {
+  return subscribeToAuthenticatedLoader(async ({ force, retryOnly, changedResources }) => {
     if (roleKey === ROLE_KEYS.SUPER_ADMIN) {
       const { values: [ticketsResult, diagnosticsState, telemetryState, pendingResult], refreshError, errors } = await settleResourceReads([
         () => dashboardRead('Support tickets', '/api/tickets', force),
         () => dashboardRead('System diagnostics', '/api/system-diagnostics', force),
         () => dashboardRead('Terminal diagnostics', '/api/terminal-diagnostics', force),
         () => dashboardRead('Pending users', '/api/users?reviewQueue=true', force)
-      ], previous, { retryOnly });
+      ], previous, { retryOnly, changedResources,
+        resourceNames: ['tickets', 'system-diagnostics', 'terminal-diagnostics', 'users'] });
       return {
         ...emptyDashboard(),
         refreshError,
@@ -117,7 +118,8 @@ export function subscribeToDashboardData({ roleKey, user, onUpdate, onError }) {
         ? dashboardRead('Member activity', '/api/terminal-diagnostics', force)
         : Promise.resolve({ data: { subjects: [] } }),
       () => dashboardRead('Pending users', '/api/users?reviewQueue=true', force)
-    ], previous, { retryOnly, groups: [[1, 2, 3, 4]] });
+    ], previous, { retryOnly, changedResources, groups: [[1, 2, 3, 4]],
+      resourceNames: ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'terminal-diagnostics', 'users'] });
 
     const prices = sortNewestFirst(
       (pricesResult.data || []).map(price => fromPrice(price.id, price)),
@@ -165,9 +167,9 @@ export function subscribeToDashboardData({ roleKey, user, onUpdate, onError }) {
       if (onError) onError(error);
     },
     resources: roleKey === ROLE_KEYS.SUPER_ADMIN
-      ? ['tickets', 'terminal-diagnostics', 'users']
+      ? ['tickets', 'system-diagnostics', 'terminal-diagnostics', 'users', 'session']
       : roleKey === ROLE_KEYS.FARM_MANAGER
-        ? ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'terminal-diagnostics', 'users']
-        : ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'users']
+        ? ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'terminal-diagnostics', 'users', 'session']
+        : ['prices', 'fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'users', 'session']
   });
 }

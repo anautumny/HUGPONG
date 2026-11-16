@@ -18,7 +18,10 @@ function createDurableRuntimeTasks(database, storage, {
   }
   async function initialize() {
     if (!await storage.get('cleanupAt')) await storage.put('cleanupAt', now() + CLEANUP_INTERVAL_MS);
-    await wake(); // Recover existing pending events after deployment/eviction.
+    // Alarms survive eviction. Preserve an existing delivery/retention deadline
+    // instead of querying the queue again after every cold health/API request.
+    // Missing alarms still recover pending events after deployment or failure.
+    if (!await storage.getAlarm()) await wake();
   }
   async function nextEvent() {
     const snapshot = await database.collection(COLLECTIONS.NOTIFICATION_EVENTS)
