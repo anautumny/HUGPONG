@@ -20,7 +20,7 @@ import {
   CONNECTIVITY_STATUS
 } from '../services/networkService';
 import { createAccountNotificationState } from '../services/notificationStateService';
-import { subscribeToCloudChanges } from '../data/dataStore';
+import { subscribeToCloudChanges, refreshFromSystemNotification } from '../data/dataStore';
 import { requestApplicationNotificationPermission } from '../services/recoveryNotificationService';
 import { notificationEventId } from '../domain/notificationIdentity';
 import { getOutboxQueue } from '../services/syncEngine';
@@ -167,10 +167,10 @@ const generateDynamicNotifications = (session, customDrafts, customLogs, readIds
   for (const event of getSystemNotifications(session)) {
     if (dismissedIds.has(event.id)) continue;
     const existing = notifs.findIndex(item => item.id === event.id);
-    const item = { id: event.id, title: event.title, msg: event.body, type: event.type,
-      icon: event.type === 'price' ? 'trending-up' : 'shield-checkmark-outline', color: '#267326',
+    const item = { id: event.id, title: event.title, msg: event.body, type: event.type, fieldId: event.fieldId,
+      icon: event.type === 'price' ? 'trending-up' : event.type === 'field' ? 'leaf-outline' : 'shield-checkmark-outline', color: '#267326',
       time: event.createdAt, createdAt: event.createdAt, unread: !readIds.has(event.id),
-      actionType: event.type === 'price' ? 'price' : 'verification' };
+      resources: event.resources, actionType: event.type === 'price' ? 'price' : event.type === 'field' ? 'field' : 'verification' };
     if (existing >= 0) notifs[existing] = item; else notifs.push(item);
   }
   return sortNewestFirst(notifs, ['createdAt']);
@@ -376,6 +376,10 @@ export default function HomeScreen({ navigation, route }) {
       navigation.navigate('Field Ops', { screen: 'SchedMain', params: { openDrafts: true, tab: 'drafts', initialTab: 'drafts', returnTo: 'Home' } });
     } else if (notif.actionType === 'price') {
       navigation.navigate('Analytics');
+    } else if (notif.actionType === 'field') {
+      void refreshFromSystemNotification(notif.resources || []).catch(() => {});
+      const fieldId = fields.find(field => field.id === notif.fieldId && field.memberUserId === (session?.employeeId || session?.id))?.id;
+      navigation.navigate('Field Ops', { screen: 'SchedMain', params: { fieldId: fieldId || null, returnTo: 'Home' } });
     } else if (notif.actionType === 'planner') {
       navigation.navigate('Planner', { screen: 'CalcMain', params: { selectedDate: notif.plannedDate } });
     }

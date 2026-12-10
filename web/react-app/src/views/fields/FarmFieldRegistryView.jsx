@@ -103,6 +103,9 @@ export default function FarmFieldRegistryView() {
   const [enrollFieldModalOpen, setEnrollFieldModalOpen] = useState(false);
   const [editField, setEditField] = useState(null);
   const [detailField, setDetailField] = useState(null);
+  const fieldFromNotification = searchParams.get('fieldId');
+  const inspectedField = detailField && fieldsState.fields.find(field => field.id === detailField.id);
+  const openEditStatus = editField && fieldsState.fields.find(field => field.id === editField.id)?.editStatus;
   const [archiveTarget, setArchiveTarget] = useState(null);
   const [isArchiving, setIsArchiving] = useState(false);
 
@@ -130,6 +133,17 @@ export default function FarmFieldRegistryView() {
       if (typeof unsubscribe === 'function') unsubscribe();
     };
   }, [user?.id, user?.employeeId]);
+
+  useEffect(() => {
+    if (!fieldFromNotification || fieldsState.isLoading) return;
+    const field = fieldsState.fields.find(item => item.id === fieldFromNotification && item.status !== 'ARCHIVED');
+    if (field) setDetailField(field);
+    setSearchParams(previous => {
+      const next = new URLSearchParams(previous);
+      next.delete('fieldId');
+      return next;
+    }, { replace: true });
+  }, [fieldFromNotification, fieldsState.fields, fieldsState.isLoading, setSearchParams]);
 
   // 2. Subscribe to Block Farms data
   useEffect(() => {
@@ -478,9 +492,10 @@ export default function FarmFieldRegistryView() {
           {isFarmManager && row.status !== 'ARCHIVED' && (
             <button
               type="button"
+              disabled={!row.editStatus?.editable}
               onClick={() => setEditField(row)}
-              title="Edit Plot Parameters"
-              className="p-1.5 rounded-lg text-hug-muted hover:text-hug-text hover:bg-surface-subtle transition-colors cursor-pointer"
+              title={row.editStatus?.editable ? 'Edit Plot Parameters' : row.editStatus?.reason || 'Field editing status is unavailable.'}
+              className="p-1.5 rounded-lg text-hug-muted hover:text-hug-text hover:bg-surface-subtle transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Edit3 className="w-4 h-4" />
             </button>
@@ -892,6 +907,7 @@ export default function FarmFieldRegistryView() {
           isOpen={Boolean(editField)}
           onClose={() => setEditField(null)}
           field={editField}
+          editStatus={openEditStatus}
           blockFarms={assignedBlockFarm ? [assignedBlockFarm] : fieldsState.blockFarms}
           fields={managerScopedFields}
           memberUsers={fieldsState.memberUsers}
@@ -914,12 +930,12 @@ export default function FarmFieldRegistryView() {
 
       {/* Read-Only Field Inspection Modal */}
       <FieldDetailModal
-        isOpen={Boolean(detailField)}
+        isOpen={Boolean(inspectedField)}
         onClose={() => setDetailField(null)}
-        field={detailField}
+        field={inspectedField}
         cropCycles={(fieldsState.cropCycles || []).filter(cycle => cycle.fieldId === detailField?.id)}
         isManager={isFarmManager}
-        onEdit={isFarmManager ? (f) => setEditField(f) : undefined}
+        onEdit={isFarmManager && inspectedField?.editStatus?.editable ? (f) => setEditField(f) : undefined}
       />
 
       {/* Read-Only Block Farm Inspection Modal (Super Admin / SRA inspect) */}

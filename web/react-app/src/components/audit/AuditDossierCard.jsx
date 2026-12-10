@@ -18,6 +18,7 @@ import ConfirmDialog from '../ui/ConfirmDialog';
 import Textarea from '../ui/Textarea';
 import { PaginationFooter } from '../ui/Table';
 import { AUDIT_STATUS, auditStatusLabel, canonicalAuditStatus } from '../../domain/auditWorkflow';
+import AuditCostBreakdown, { monthlyBreakdownPath, monthlyCostExplanation } from './AuditCostBreakdown';
 
 const OPERATION_PAGE_SIZE = 10;
 
@@ -253,16 +254,18 @@ export default function AuditDossierCard({
 
         <div className="bg-surface border border-border rounded-xl p-3.5 shadow-2xs min-w-0 overflow-hidden flex flex-col justify-between">
           <span className="text-[10px] text-hug-muted uppercase font-semibold block mb-1">
-            Certified Cost
+            Total production cost
           </span>
-          <strong className="text-base sm:text-lg lg:text-xl font-black text-primary dark:text-primary-light truncate block">
-            ₱{totalCost.toLocaleString()}
+          <strong className="text-base sm:text-lg lg:text-xl font-black text-danger truncate block">
+            {formatCurrency(report.totalCost ?? totalCost)}
           </strong>
+          <p className="mt-1 text-xs text-hug-muted">{monthlyCostExplanation}</p>
         </div>
       </div>
 
       {/* Operations Ledger Table */}
       <div className="flex flex-col gap-2">
+        {!!operationLogs.length && <AuditCostBreakdown path={monthlyBreakdownPath(report)} />}
         <div className="flex items-center justify-between flex-wrap gap-2">
           <h4 className="text-xs font-bold text-hug-text uppercase tracking-wider">
             SRA Monthly Operations Schedule ({report.periodKey || report.period || report.month})
@@ -379,12 +382,12 @@ export default function AuditDossierCard({
             </tbody>
             {operationLogs.length > 0 && (
               <tfoot>
-                <tr className="bg-primary-bg/20 dark:bg-primary/10 font-black border-t-2 border-primary">
-                  <td colSpan={6} className="px-3 py-3 text-right text-xs uppercase tracking-wider text-primary dark:text-primary-light">
-                    Total Verified Cost ({report.periodKey || report.period || report.month}):
+                <tr className="bg-danger-bg/20 font-black border-t-2 border-danger">
+                  <td colSpan={6} className="px-3 py-3 text-right text-xs uppercase tracking-wider text-danger">
+                    Total production cost ({report.periodKey || report.period || report.month})
                   </td>
-                  <td className="px-3 py-3 text-right font-mono text-sm text-primary dark:text-primary-light font-black">
-                    {formatCurrency(totalCost)}
+                  <td className="px-3 py-3 text-right font-mono text-sm text-danger font-black">
+                    {formatCurrency(report.totalCost ?? totalCost)}
                   </td>
                 </tr>
               </tfoot>

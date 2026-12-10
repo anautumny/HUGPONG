@@ -33,6 +33,6 @@ export async function archiveOperations(ids, takeoverGrant = null, baseVersion =
 export async function verifySupervisorAuth({ password, fieldId }) {
   return authenticatedRequest('/auth/verify-password', {
     method: 'POST',
-    body: { password, purpose: 'MANAGER_TAKEOVER', fieldId }
+    body: { password, purpose: 'MANAGER_TAKEOVER', fieldId, takeoverAttemptId: globalThis.crypto.randomUUID() }
   });
 }

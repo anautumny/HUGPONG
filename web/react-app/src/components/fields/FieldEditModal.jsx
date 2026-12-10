@@ -8,6 +8,7 @@ export default function FieldEditModal({
   isOpen = false,
   onClose,
   field = null,
+  editStatus,
   blockFarms = [],
   fields = [],
   memberUsers = [],
@@ -49,6 +50,7 @@ export default function FieldEditModal({
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (!editStatus?.editable) return;
     setServerError(null);
 
     const validation = {};
@@ -110,6 +112,7 @@ export default function FieldEditModal({
           <Button
             variant="primary"
             onClick={handleSubmit}
+            disabled={!editStatus?.editable}
             isLoading={isSubmitting}
             loadingText="Updating field..."
           >
@@ -119,6 +122,7 @@ export default function FieldEditModal({
       }
     >
       <form onSubmit={handleSubmit} className="space-y-4">
+        {!editStatus?.editable && <p className="text-sm font-semibold text-danger">{editStatus?.reason || 'Field editing status is unavailable.'}</p>}
         {serverError && (
           <div className="p-3 bg-danger-bg dark:bg-danger/20 border border-danger/30 rounded-xl text-xs font-bold text-danger">
             {serverError}
@@ -160,7 +164,7 @@ export default function FieldEditModal({
               id="edit-member-user"
               value={memberUserId}
               onChange={(e) => setMemberUserId(e.target.value)}
-              disabled={isSubmitting}
+              disabled={isSubmitting || !editStatus?.editable}
               placeholder="Unassigned (No member)..."
               options={memberUsers.map(m => ({
                 value: m.id || m.employeeId,
@@ -192,7 +196,7 @@ export default function FieldEditModal({
                 if (errors.areaHa) setErrors(prev => ({ ...prev, areaHa: null }));
               }}
               error={Boolean(errors.areaHa)}
-              disabled={isSubmitting}
+              disabled={isSubmitting || !editStatus?.editable}
             />
           </FormField>
 

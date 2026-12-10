@@ -52,6 +52,10 @@ function notificationFromAudit(event) {
 function queueSystemNotification(writer, database, audit) {
   const event = notificationFromAudit(audit);
   if (!event) return;
+  queueNotificationEvent(writer, database, event);
+}
+
+function queueNotificationEvent(writer, database, event) {
   const createdAtMs = Date.parse(event.createdAt);
   writer.create(database.collection(COLLECTIONS.NOTIFICATION_EVENTS).doc(event.id), {
     ...event, dispatchState: 'PENDING', nextAttemptAtMs: Date.now(), attempts: 0,
@@ -59,10 +63,35 @@ function queueSystemNotification(writer, database, audit) {
   });
 }
 
+const fieldNotificationMessages = {
+  takeover: ['Manager Takeover started', 'Your Farm Manager entered Manager Takeover'],
+  details: ['Field details updated', 'Your Farm Manager updated the plot details'],
+  assigned: ['Field assigned', 'Your Farm Manager assigned you to'],
+  unassigned: ['Field assignment ended', 'Your Farm Manager ended your assignment'],
+  stage: ['Crop stage updated', 'Your Farm Manager updated the crop stage'],
+  stagePlan: ['Stage plan updated', 'Your Farm Manager updated the stage plan'],
+  operation: ['Field operation recorded', 'Your Farm Manager recorded an operation'],
+  correction: ['Field operation corrected', 'Your Farm Manager corrected an operation'],
+  archive: ['Field operation archived', 'Your Farm Manager archived operation records'],
+  fieldArchived: ['Field archived', 'Your Farm Manager archived']
+};
+
+function queueFieldNotification(writer, database, { fieldId, recipientUserId, actorUserId, sourceEventId, change, createdAt }) {
+  if (!recipientUserId || recipientUserId === actorUserId) return;
+  const [title, message] = fieldNotificationMessages[change];
+  const preposition = ['assigned', 'fieldArchived'].includes(change) ? '' : 'for ';
+  queueNotificationEvent(writer, database, {
+    id: `notif-field-${hash(JSON.stringify([sourceEventId, fieldId, recipientUserId, change])).slice(0, 40)}`,
+    type: 'field', sourceEventId, fieldId, recipientUserId, change, title,
+    body: `${message} ${preposition}field ${fieldId}.`, resources: ['fields', 'crop-cycles', 'logs'], createdAt
+  });
+}
+
 async function canReceiveNotification(database, event, actor) {
   const userId = userIdOf(actor);
   const role = canonicalRole(actor?.role || actor?.canonicalRole);
   if (!userId || actor?.status !== 'ACTIVE') return false;
+  if (event.type === 'field') return role === ROLES.MEMBER_FARMER && userId === event.recipientUserId;
   if (!eventIsEligible(event, actor)) return false;
   if (event.type === 'price') return [ROLES.MEMBER_FARMER, ROLES.FARM_MANAGER, ROLES.SRA_ADMIN].includes(role);
   if (event.type === 'verification-result') return userId === event.entityId;
@@ -126,21 +155,34 @@ async function unregisterPushDevice(database, user, clientInstanceId) {
 
 function publicNotification(event) {
   return { id: event.id, type: event.type, title: event.title, body: event.body, createdAt: event.createdAt,
-    resources: event.resources, entityId: event.type === 'price' ? event.entityId : undefined };
+    resources: event.resources, entityId: event.type === 'price' ? event.entityId : undefined,
+    ...(event.type === 'field' && !['unassigned', 'fieldArchived'].includes(event.change) ? { fieldId: event.fieldId } : {}) };
 }
 
 async function notificationInbox(database, actor, { cursor, limit = 50, now = Date.now() } = {}) {
   const eligibleFrom = notificationEligibleFrom(actor);
   if (eligibleFrom === null || actor?.status !== 'ACTIVE') return { data: [], eligibleFrom: null, page: { hasMore: false, nextCursor: null } };
   const subscriptions = await notificationSubscriptions(database, actor);
-  let query = database.collection(COLLECTIONS.NOTIFICATION_EVENTS)
-    .where('createdAt', '>=', new Date(Math.max(now - RETENTION_MS, eligibleFrom)).toISOString()).orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
-  const after = decodeCursor(cursor);
-  if (after) query = query.startAfter(after.value, after.id);
-  // Bounded scan and an explicit continuation, including pages with no authorized rows.
-  const snapshot = await query.limit(limit + 1).get();
-  const scanned = snapshot.docs.slice(0, limit);
   const role = canonicalRole(actor?.role || actor?.canonicalRole);
+  const after = decodeCursor(cursor);
+  const events = database.collection(COLLECTIONS.NOTIFICATION_EVENTS);
+  const readPage = (selection, threshold) => {
+    let query = selection.where('createdAt', '>=', new Date(threshold).toISOString()).orderBy('createdAt', 'desc').orderBy('__name__', 'desc');
+    if (after) query = query.startAfter(after.value, after.id);
+    return query.limit(limit + 1).get();
+  };
+  const [system, field] = await Promise.all([
+    readPage(events.where('type', 'in', ['price', 'verification-request', 'verification-result']), Math.max(now - RETENTION_MS, eligibleFrom)),
+    role === ROLES.MEMBER_FARMER ? readPage(events.where('recipientUserId', '==', userIdOf(actor)), now - RETENTION_MS) : null
+  ]);
+  // Read shared and member-specific events independently so other members' alerts cannot fill a page.
+  const page = [...system.docs, ...(field?.docs || [])].sort((left, right) => {
+    const a = left.data().createdAt;
+    const b = right.data().createdAt;
+    if (a !== b) return a > b ? -1 : 1;
+    return left.id === right.id ? 0 : (left.id > right.id ? -1 : 1);
+  });
+  const scanned = page.slice(0, limit);
   const reviewEvents = userIdOf(actor) && actor?.status === 'ACTIVE' && [ROLES.FARM_MANAGER, ROLES.SRA_ADMIN, ROLES.SUPER_ADMIN].includes(role)
     ? scanned.map(doc => doc.data()).filter(event => event.type === 'verification-request' && event.expiresAtMs > now) : [];
   const lookup = new Map();
@@ -165,12 +207,12 @@ async function notificationInbox(database, actor, { cursor, limit = 50, now = Da
   const data = [];
   for (const doc of scanned) {
     const event = { id: doc.id, ...doc.data() };
-    if (event.expiresAtMs > now && subscriptions.some(subscription => coversEvent(subscription, event))
+    if (event.expiresAtMs > now && (event.type === 'field' || subscriptions.some(subscription => coversEvent(subscription, event)))
       && await canReceiveNotification(scopedDatabase, event, actor)) data.push(publicNotification(event));
   }
   const last = scanned.at(-1);
-  return { data, eligibleFrom: new Date(eligibleFrom).toISOString(), page: { hasMore: snapshot.docs.length > limit,
-    nextCursor: snapshot.docs.length > limit && last ? encodeCursor(last.data().createdAt, last.id) : null } };
+  return { data, eligibleFrom: new Date(eligibleFrom).toISOString(), page: { hasMore: page.length > limit,
+    nextCursor: page.length > limit && last ? encodeCursor(last.data().createdAt, last.id) : null } };
 }
 
 async function dispatchNotification(database, eventId, { send = sendExpoPushNotification, checkReceipt = checkExpoPushReceipt, now = Date.now(), owner = randomUUID(), pageSize = 20, maxPages = Infinity } = {}) {
@@ -194,7 +236,8 @@ async function dispatchNotification(database, eventId, { send = sendExpoPushNoti
   let pages = 0;
   try {
     do {
-      let query = database.collection(COLLECTIONS.MOBILE_PUSH_DEVICES).where('enabled', '==', true).orderBy('__name__');
+      let query = database.collection(COLLECTIONS.MOBILE_PUSH_DEVICES);
+      query = (event.recipientUserId ? query.where('userId', '==', event.recipientUserId) : query.where('enabled', '==', true)).orderBy('__name__');
       if (cursor) query = query.startAfter(cursor);
       const devices = await query.limit(pageSize).get();
       for (const doc of devices.docs) {
@@ -243,7 +286,7 @@ async function dispatchNotification(database, eventId, { send = sendExpoPushNoti
         const result = await send(device.token, { title: event.title, body: event.body, channelId: CHANNEL_ID,
           ttl: Math.max(1, Math.min(2419200, Math.floor((deliveryExpiresAt - now) / 1000))), tag: event.id,
           data: { hugpongType: 'system-update', notificationId: event.id, recipientUserId: device.userId,
-            createdAt: event.createdAt, resources: event.resources } });
+            createdAt: event.createdAt, resources: event.resources, type: event.type } });
         const permanent = ['DeviceNotRegistered', 'MessageTooBig', 'PUSH_TOKEN_INVALID'].includes(result.code);
         await receiptRef.set({ eventId, deviceId: doc.id, userId: device.userId, accepted: result.success === true,
           permanent, ticketId: result.ticketId || null, errorCode: result.code || null,
@@ -312,5 +355,5 @@ function startNotificationDelivery(database, { logger = console, retryMs = 1000,
   return { stop() { stopped = true; clearTimeout(timer); clearTimeout(listenerRetry); unsubscribe?.(); } };
 }
 
-module.exports = { RETENTION_MS, CHANNEL_ID, notificationFromAudit, queueSystemNotification, canReceiveNotification, ensureNotificationStart,
+module.exports = { RETENTION_MS, CHANNEL_ID, notificationFromAudit, queueSystemNotification, queueFieldNotification, canReceiveNotification, ensureNotificationStart,
   registerPushDevice, unregisterPushDevice, notificationInbox, dispatchNotification, startNotificationDelivery };

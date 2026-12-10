@@ -75,7 +75,11 @@ export default function NotificationBell() {
     if (!current()) return;
     if (!Array.isArray(result.data) || !result.data.some(row => row.id === item.id && row.read && (action !== 'dismiss' || row.dismissed))) throw new Error('Notification update was not confirmed. Please retry.');
     applyState(result.data);
-    if (shouldOpen) { setOpen(false); navigate(item.type === 'price' ? '/prices' : '/users'); }
+    if (shouldOpen) {
+      setOpen(false);
+      if (item.type === 'field') navigate(item.fieldId ? `/fields?fieldId=${encodeURIComponent(item.fieldId)}` : '/fields');
+      else navigate(item.type === 'price' ? '/prices' : '/users');
+    }
   });
 
   const bulk = async action => {

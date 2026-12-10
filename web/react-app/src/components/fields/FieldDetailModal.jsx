@@ -60,6 +60,7 @@ export default function FieldDetailModal({
       icon={Layers}
       footer={footer}
     >
+      {isManager && field.editStatus?.reason && <p className="mb-3 text-sm font-semibold text-hug-muted">{field.editStatus.reason}</p>}
       <div className="space-y-5">
         {/* Top Summary Row */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-bg dark:bg-[#0C1015] p-4 rounded-2xl border border-border">

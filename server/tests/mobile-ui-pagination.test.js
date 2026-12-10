@@ -97,6 +97,7 @@ function harness() {
       if (name.endsWith('/ui/Pagination')) return { __esModule: true, default: 'Pagination', usePagination: load('components/ui/Pagination.js').usePagination };
       if (name.endsWith('/ui/useConfirmation')) return load('../../web/react-app/src/components/ui/useConfirmation.jsx');
       if (name === './ConfirmDialog') return { __esModule: true, default: 'ConfirmDialog' };
+      if (name === './AuditCostBreakdown') return { __esModule: true, default: 'AuditCostBreakdown', monthlyBreakdownPath: report => report?.id || '' };
       if (name.endsWith('/notificationIdentity')) return load('domain/notificationIdentity.js');
       if (name.endsWith('/syncPresentation')) return load('domain/syncPresentation.js');
       if (name.endsWith('/haptics')) return { hapticFeedback: { light: () => {}, success: () => {}, warning: () => {}, error: () => {} } };
@@ -437,16 +438,17 @@ test('Web notification bulk controls confirm clearing and ignore late results af
   assert.ok(find(tree, node => node.props['aria-label'] === 'Notifications, 1 unread'), 'old account clear cannot remove the new account inbox');
 });
 
-test('Web and Mobile selected-date compilation controls send the same scope and clear an outdated saved selection', async t => {
+test('Web and Mobile month-range compilation controls send the same scope and clear an outdated saved selection', async t => {
   for (const mobile of [false, true]) {
     const runtime = harness(); t.after(() => runtime.unmount());
     const previews = [], saves = [];
     const summary = scope => ({ ...scope, sourceReportCount: 1, monthCount: 1, blockFarmCount: 1, operationCount: 2, fieldCount: 1, memberCount: 1, hectaresAudited: 2, totalCost: 50, monthlySummaries: [], farmSummaries: [], sourceReports: [] });
     const service = {
-      fetchCropYearOptions: async () => ({ data: { cropYearCycles: ['2026-2027'], blockFarms: [] } }),
+      fetchCropYearOptions: async () => ({ data: { cropYearCycles: ['2026-2027'], blockFarms: [], reportingMonths: { '2026-2027': ['2026-08', '2026-09', '2026-10', '2026-11'] } } }),
       previewCropYear: async scope => { previews.push({ ...scope }); return { data: summary(scope) }; },
       fetchCropYearCompilations: async () => ({ data: [] }),
-      compileCropYear: async scope => { saves.push({ ...scope }); return { data: { ...summary(scope), id: 'SAVED-SELECTED-DATES', compiledAt: '2026-11-15T00:00:00Z', compiledByName: 'SRA Admin' } }; },
+      compileCropYear: async scope => { saves.push({ ...scope }); return { data: { ...summary(scope), id: 'SAVED-SELECTED-MONTHS', compiledAt: '2026-11-15T00:00:00Z', compiledByName: 'SRA Admin' } }; },
+      cropYearBreakdownPath: () => '/cost-breakdown',
     };
     const Screen = runtime.load(mobile ? 'components/CropYearCompilationScreen.js' : '../../web/react-app/src/components/audit/CropYearCompilationModal.jsx', mobile ? {
       'react-native': { ...native, ActivityIndicator: 'ActivityIndicator', BackHandler: { addEventListener: () => ({ remove() {} }) } },
@@ -461,25 +463,25 @@ test('Web and Mobile selected-date compilation controls send the same scope and 
     const render = () => runtime.render(Screen, { onClose() {} });
     render(); await new Promise(resolve => setImmediate(resolve)); render(); await new Promise(resolve => setImmediate(resolve)); let tree = render();
     const selector = mobile ? find(tree, node => node.type === 'SearchableSelect' && node.props.label === 'Compilation coverage')
-      : find(tree, node => node.type === 'Select' && node.props.options?.some(option => option.value === 'DATE_RANGE'));
-    if (mobile) selector.props.onSelect({ id: 'DATE_RANGE' }); else selector.props.onChange({ target: { value: 'DATE_RANGE' } });
+      : find(tree, node => node.type === 'Select' && node.props.options?.some(option => option.value === 'MONTH_RANGE'));
+    if (mobile) selector.props.onSelect({ id: 'MONTH_RANGE' }); else selector.props.onChange({ target: { value: 'MONTH_RANGE' } });
     tree = render(); const before = previews.length;
-    const setDate = (label, value) => {
-      const node = mobile ? find(tree, item => item.props.accessibilityLabel === `Compilation ${label.toLowerCase()}`)
-        : find(find(tree, item => item.type === 'label' && item.props.children.includes(label)), item => item.type === 'input');
-      if (mobile) node.props.onChangeText(value); else node.props.onChange({ target: { value } });
+    const setMonth = (label, value) => {
+      const node = mobile ? find(tree, item => item.type === 'SearchableSelect' && item.props.label === label)
+        : find(find(tree, item => item.type === 'label' && item.props.children.includes(label)), item => item.type === 'Select');
+      if (mobile) node.props.onSelect({ id: value }); else node.props.onChange({ target: { value } });
       tree = render();
     };
-    setDate('Start date', '2026-09-10'); setDate('End date', '2026-09-01');
-    await new Promise(resolve => setImmediate(resolve)); assert.equal(previews.length, before, 'incomplete/reversed dates do not issue previews');
-    setDate('End date', '2026-09-20'); await new Promise(resolve => setImmediate(resolve)); tree = render();
-    assert.deepEqual(previews.at(-1), { cropYearCycle: '2026-2027', blockFarmId: '', coverageMode: 'DATE_RANGE', startDate: '2026-09-10', endDate: '2026-09-20' });
-    const compile = mobile ? find(tree, node => node.type === 'TouchableOpacity' && find(node, child => child.type === 'Text' && child.props.children.includes('Compile Selected Dates')))
-      : find(tree, node => node.type === 'Button' && node.props.children.includes('Compile Selected Dates'));
+    setMonth('Start month', '2026-09'); setMonth('End month', '2026-08');
+    await new Promise(resolve => setImmediate(resolve)); assert.equal(previews.length, before, 'incomplete or reversed months do not issue previews');
+    setMonth('End month', '2026-10'); await new Promise(resolve => setImmediate(resolve)); tree = render();
+    assert.deepEqual(previews.at(-1), { cropYearCycle: '2026-2027', blockFarmId: '', coverageMode: 'MONTH_RANGE', startMonth: '2026-09', endMonth: '2026-10' });
+    const compile = mobile ? find(tree, node => node.type === 'TouchableOpacity' && find(node, child => child.type === 'Text' && child.props.children.includes('Compile Selected Months')))
+      : find(tree, node => node.type === 'Button' && node.props.children.includes('Compile Selected Months'));
     assert.equal(compile.props.disabled, false);
     await (mobile ? compile.props.onPress() : compile.props.onClick()); tree = render();
-    assert.deepEqual(saves[0], previews.at(-1)); assert.ok(JSON.stringify(tree).includes('SAVED-SELECTED-DATES'));
-    setDate('End date', '2026-09-25'); assert.equal(JSON.stringify(tree).includes('SAVED-SELECTED-DATES'), false, 'exports cannot use the prior date-range snapshot');
+    assert.deepEqual(saves[0], previews.at(-1)); assert.ok(JSON.stringify(tree).includes('SAVED-SELECTED-MONTHS'));
+    setMonth('End month', '2026-11'); assert.equal(JSON.stringify(tree).includes('SAVED-SELECTED-MONTHS'), false, 'exports cannot use the prior month-range snapshot');
     runtime.unmount();
   }
 });
@@ -564,8 +566,9 @@ test('Web audit dossier labels use the canonical report month rather than blank 
   }).default;
   const tree = runtime.render(Dossier, { report: { id: 'REPORT-1', blockFarmId: 'BF-A', periodKey: '2026-09', period: 'STALE MONTH', status: 'COMPILED', totalCost: 1000,
     operationSnapshots: [{ fieldId: 'FLD-1', operationName: 'Weeding', performedOn: '2026-09-01', quantity: { value: 1, unit: 'ha' }, totalCost: 1000, laborEntries: [], lineItems: [] }] }, blockFarms: [{ id: 'BF-A', name: 'NACAYAO' }] });
-  for (const label of ['SRA Monthly Operations Schedule', 'Total Verified Cost']) {
-    const node = find(tree, item => item.props?.children?.some(child => typeof child === 'string' && child.includes(label)));
+  for (const label of ['SRA Monthly Operations Schedule', 'Total production cost']) {
+    const node = find(tree, item => Array.isArray(item.props?.children) && item.props.children.includes('2026-09')
+      && item.props.children.some(child => typeof child === 'string' && child.includes(label)));
     assert.ok(node, label);
     assert.ok(node.props.children.includes('2026-09'), label);
     assert.equal(node.props.children.includes('STALE MONTH'), false, label);

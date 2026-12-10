@@ -19,6 +19,7 @@ import { subscribeToCloudChanges } from '../data/dataStore';
 import { useTranslation } from '../services/i18n';
 import AuditHistoryModal from '../components/AuditHistoryModal';
 import CropYearCompilationScreen from '../components/CropYearCompilationScreen';
+import AuditCostBreakdown, { monthlyBreakdownPath, monthlyCostExplanation } from '../components/AuditCostBreakdown';
 import AuditQrSheet from '../components/AuditQrSheet';
 import ArchiveFilters from '../components/ArchiveFilters';
 import LiveQRScanner from '../components/LiveQRScanner';
@@ -1548,6 +1549,10 @@ export default function FieldOpsScreen({ navigation, route }) {
   })();
 
   const openAssignModal = (fieldToEdit = null) => {
+    if (fieldToEdit && !fieldToEdit.editStatus?.editable) {
+      Alert.alert('Field editing unavailable', fieldToEdit.editStatus?.reason || 'Refresh the field to check whether it can be edited.');
+      return;
+    }
     const session = getCurrentSession();
     const userId = session?.employeeId || session?.id || '';
     const matchedBf = fieldToEdit
@@ -7201,12 +7206,12 @@ export default function FieldOpsScreen({ navigation, route }) {
                         <TouchableOpacity 
                           style={{ padding: 10, backgroundColor: '#fff', borderRadius: 8, borderWidth: 1, borderColor: COLORS.border, marginLeft: 10, alignItems: 'center', justifyContent: 'center' }}
                           onPress={() => {
-                            setShowFieldsModal(false);
+                            if (field.editStatus?.editable) setShowFieldsModal(false);
                             openAssignModal(field);
                           }}
-                          title="Edit Field Ownership"
+                          accessibilityLabel={field.editStatus?.editable ? 'Edit Field Ownership' : field.editStatus?.reason || 'Field editing status is unavailable'}
                         >
-                          <Ionicons name="pencil" size={16} color={COLORS.primary} />
+                          <Ionicons name={field.editStatus?.editable ? 'pencil' : 'lock-closed-outline'} size={16} color={field.editStatus?.editable ? COLORS.primary : COLORS.textMuted} />
                         </TouchableOpacity>
                       )}
                     </View>
@@ -7808,6 +7813,12 @@ export default function FieldOpsScreen({ navigation, route }) {
                   const result = await saveFieldPlot(fieldPayload, !managerAssignForm.isEditing);
                   if (!result || !result.success) {
                     Alert.alert('Validation Error', result?.message || 'Failed to save field plot.');
+                    return;
+                  }
+                  if (result.queued) {
+                    setShowManagerAssignModal(false);
+                    setShowOwnerDropdown(false);
+                    Alert.alert('Field edit queued', 'The edit will apply when the server confirms the field is still editable.');
                     return;
                   }
                   if (selectedField?.id === rawFieldId || !managerAssignForm.isEditing) setSelectedField(result.field);
@@ -8697,10 +8708,15 @@ export default function FieldOpsScreen({ navigation, route }) {
                       <Text style={{ fontSize: 14, fontWeight: '900', color: COLORS.text, marginTop: 4 }}>{totalHa.toFixed(2)} Ha</Text>
                     </View>
                     <View style={{ flexGrow: 1, flexBasis: 100, minHeight: 68, justifyContent: 'space-between', backgroundColor: '#F8FAF5', paddingVertical: 10, paddingHorizontal: 9, borderRadius: RADIUS.md, borderWidth: 1, borderColor: '#E4EEE1' }}>
-                      <Text style={{ fontSize: 9.5, fontWeight: '700', color: COLORS.textMuted, textTransform: 'uppercase', letterSpacing: 0.3 }}>{t('stat_total_cost_short', 'Total Cost')}</Text>
-                      <Text style={{ fontSize: 14, fontWeight: '900', color: COLORS.primary, marginTop: 4 }}>₱{totalCost.toLocaleString()}</Text>
+                      <Text style={{ fontSize: 9.5, fontWeight: '700', color: COLORS.danger || '#B91C1C', textTransform: 'uppercase', letterSpacing: 0.3 }}>{monthReport ? 'Total production cost' : 'Recorded monthly cost'}</Text>
+                      <Text style={{ fontSize: 14, fontWeight: '900', color: COLORS.danger || '#B91C1C', marginTop: 4 }}>₱{Number(monthReport?.totalCost ?? totalCost).toLocaleString()}</Text>
                     </View>
                   </View>
+
+                  {monthReport && <>
+                    <Text style={s.monthlyAuditNote}>{monthlyCostExplanation}</Text>
+                    <AuditCostBreakdown path={monthlyBreakdownPath(monthReport)} />
+                  </>}
 
                   {/* Polished Primary Action Button */}
                   <TouchableOpacity
@@ -9323,9 +9339,11 @@ export default function FieldOpsScreen({ navigation, route }) {
                     <Text style={s.auditVal}>{repFields} {repFields === 1 ? 'field' : 'fields'}</Text>
                   </View>
                   <View style={s.auditRow}>
-                    <Text style={s.auditLabel}>{t('report_total_cost', 'Total Operational Cost')}</Text>
-                    <Text style={s.auditVal}>Php {repCost.toLocaleString()}</Text>
+                    <Text style={[s.auditLabel, { color: COLORS.danger || '#B91C1C' }]}>Total production cost</Text>
+                    <Text style={[s.auditVal, { color: COLORS.danger || '#B91C1C' }]}>Php {repCost.toLocaleString()}</Text>
                   </View>
+                  <Text style={s.monthlyAuditNote}>{monthlyCostExplanation}</Text>
+                  <AuditCostBreakdown path={monthlyBreakdownPath(activeReport)} />
                   <View style={s.auditRow}>
                     <Text style={s.auditLabel}>{t('report_compiled_logs', 'Compiled Operation Logs')}</Text>
                     <Text style={s.auditVal}>{repLogs} {repLogs === 1 ? 'log' : 'logs'}</Text>
@@ -9756,10 +9774,10 @@ export default function FieldOpsScreen({ navigation, route }) {
                 return (
                   <View style={{ flexDirection: 'row', backgroundColor: '#F8FAF5', borderRadius: RADIUS.md, paddingVertical: 11, paddingHorizontal: 8, alignItems: 'center', borderWidth: 1, borderColor: '#E5E7EB' }}>
                     <View style={{ flex: 1, alignItems: 'center' }}>
-                      <Text style={{ fontSize: 16, fontWeight: '900', color: COLORS.text }}>
+                      <Text style={{ fontSize: 16, fontWeight: '900', color: COLORS.danger || '#B91C1C' }}>
                         ₱{Number(scannedAuditReport?.totalCost || 0).toLocaleString()}
                       </Text>
-                      <Text style={{ fontSize: 10, fontWeight: '600', color: COLORS.textMuted, marginTop: 2 }}>Total Cost</Text>
+                      <Text style={{ fontSize: 10, fontWeight: '600', color: COLORS.danger || '#B91C1C', marginTop: 2 }}>Total production cost</Text>
                     </View>
                     <View style={{ width: 1, height: 24, backgroundColor: '#E2E8DC' }} />
                     <View style={{ flex: 1, alignItems: 'center' }}>
@@ -9778,6 +9796,8 @@ export default function FieldOpsScreen({ navigation, route }) {
                   </View>
                 );
               })()}
+
+              <Text style={s.monthlyAuditNote}>{monthlyCostExplanation}</Text>
 
               {/* Farm & Report Metadata */}
               <View style={{ backgroundColor: '#F8FAF5', padding: 12, borderRadius: RADIUS.md, borderWidth: 1, borderColor: '#E5E7EB', gap: 6 }}>
@@ -9841,6 +9861,7 @@ export default function FieldOpsScreen({ navigation, route }) {
               )}
 
               {/* Compiled operation table */}
+              {inspectionOperations.length > 0 && <AuditCostBreakdown path={monthlyBreakdownPath(scannedAuditReport)} />}
               {inspectionOperations.length > 0 && (
                 <View style={{ backgroundColor: '#fff', padding: 12, borderRadius: RADIUS.md, borderWidth: 1, borderColor: '#E5E7EB', gap: 6 }}>
                   <Text style={{ fontSize: 11.5, fontWeight: '800', color: COLORS.primary, marginBottom: 2 }}>

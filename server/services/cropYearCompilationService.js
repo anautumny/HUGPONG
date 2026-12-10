@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { COLLECTIONS, ROLES, canonicalRole, createAuditHash, calendarDate } = require('../schema/firestoreSchema');
 const { validateCanonicalAuditReport } = require('../domain/auditWorkflow');
 const { queueAuditEvent } = require('./auditWriter');
+const { costBreakdownPage } = require('../domain/auditCostBreakdown');
 
 const MAX_REPORTS = 2000;
 const MAX_DOCUMENT_BYTES = 800 * 1024;
@@ -20,8 +21,17 @@ function selection(input = {}) {
   if (!match || Number(match[2]) !== Number(match[1]) + 1) throw fail('Select a Crop Year Cycle in YYYY-YYYY format.');
   const blockFarmId = String(input.blockFarmId || '').trim().toUpperCase();
   if (blockFarmId && !/^[A-Z0-9_-]{1,80}$/.test(blockFarmId)) throw fail('Block Farm selection is invalid.');
-  if (input.coverageMode && !['TO_DATE', 'DATE_RANGE'].includes(input.coverageMode)) throw fail('Choose all certified operations or a selected date range.');
-  if (input.coverageMode === 'TO_DATE' && (input.startDate || input.endDate)) throw fail('Date filters require selected date range coverage.');
+  if (input.coverageMode && !['TO_DATE', 'DATE_RANGE', 'MONTH_RANGE'].includes(input.coverageMode)) throw fail('Choose crop year to date or a month range.');
+  if (input.coverageMode === 'TO_DATE' && (input.startDate || input.endDate || input.startMonth || input.endMonth)) throw fail('Select month range coverage to filter a compilation.');
+  if (input.coverageMode === 'MONTH_RANGE' || input.startMonth || input.endMonth) {
+    const startMonth = String(input.startMonth || '');
+    const endMonth = String(input.endMonth || '');
+    const valid = /^\d{4}-(0[1-9]|1[0-2])$/;
+    if (!valid.test(startMonth) || !valid.test(endMonth) || startMonth > endMonth) throw fail('Choose a start month and an end month on or after it.');
+    const [year, month] = endMonth.split('-').map(Number);
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    return { cropYearCycle, blockFarmId: blockFarmId || null, startMonth, endMonth, startDate: `${startMonth}-01`, endDate: `${endMonth}-${lastDay}` };
+  }
   const hasRange = input.coverageMode === 'DATE_RANGE' || Boolean(input.startDate || input.endDate);
   let range = {};
   if (hasRange) {
@@ -57,7 +67,7 @@ async function certifiedReports(database, blockFarmId = null, transaction = null
 
 // Month/version reports are incremental. Include every certified version, then
 // deduplicate operations; never discard earlier versions by selecting only the latest.
-function buildCompilation(reports, input) {
+function buildCompilation(reports, input, operationEntries) {
   const scope = selection(input);
   const operations = new Map();
   const sources = [];
@@ -68,12 +78,14 @@ function buildCompilation(reports, input) {
   let duplicateOperationCount = 0;
   for (const report of [...reports].sort((a, b) => String(a.id).localeCompare(String(b.id)))) {
     if (report.status !== 'CERTIFIED' || (scope.blockFarmId && report.blockFarmId !== scope.blockFarmId)) continue;
+    if (scope.startMonth && (report.periodKey < scope.startMonth || report.periodKey > scope.endMonth)) continue;
     if ([report.cropYearCycle, ...(report.cropYearCycles || [])].includes(scope.cropYearCycle)
       && (report.operationSnapshots || []).some(operation => !operationCropYear(operation, report))) {
       throw fail(`Certified report ${report.id} has operations without an unambiguous Crop Year Cycle. Correct its source identity before compiling.`, 409);
     }
     const selected = (report.operationSnapshots || []).filter(operation => {
       if (operationCropYear(operation, report) !== scope.cropYearCycle) return false;
+      if (scope.startMonth) return true;
       if (!scope.startDate) return true;
       let date;
       try { date = calendarDate(String(operation.performedOn || operation.isoDate || operation.date || '').slice(0, 10), 'performedOn'); }
@@ -132,11 +144,12 @@ function buildCompilation(reports, input) {
   const monthlySummaries = [...months.values()].sort((a, b) => a.periodKey.localeCompare(b.periodKey)).map(month => ({
     periodKey: month.periodKey, operationCount: month.operationCount, totalCost: round(month.totalCost), blockFarmCount: month.farms.size
   }));
-  const result = { ...scope, status: 'COMPILED', coverage: scope.startDate ? 'CERTIFIED_DATE_RANGE' : 'CERTIFIED_REPORTS_TO_DATE', sourceReports: sources,
+  const result = { ...scope, status: 'COMPILED', coverage: scope.startMonth ? 'CERTIFIED_MONTH_RANGE' : (scope.startDate ? 'CERTIFIED_DATE_RANGE' : 'CERTIFIED_REPORTS_TO_DATE'), sourceReports: sources,
     sourceReportCount: sources.length, duplicateOperationCount, operationCount: operations.size, fieldCount: fields.size,
     memberCount: members.size, blockFarmCount: farms.size, monthCount: months.size,
     periods: monthlySummaries.map(month => month.periodKey), totalCost: round([...operations.values()].reduce((sum, entry) => sum + Number(entry.operation.totalCost), 0)),
     hectaresAudited: round([...fields.values()].reduce((sum, field) => sum + Number(field.areaHa), 0)), farmSummaries, monthlySummaries };
+  if (operationEntries) operationEntries.push(...operations.values());
   return { ...result, contentHash: digest(result) };
 }
 
@@ -145,14 +158,20 @@ async function compilationOptions(database, user) {
   const reports = await certifiedReports(database);
   const years = new Set();
   const farms = new Map();
+  const reportingMonths = new Map();
   reports.forEach(report => {
     (report.operationSnapshots || []).forEach(operation => {
       const value = String(operationCropYear(operation, report) || '');
-      if (/^(\d{4})-\d{4}$/.test(value) && Number(value.slice(5)) === Number(value.slice(0, 4)) + 1) years.add(value);
+      if (/^(\d{4})-\d{4}$/.test(value) && Number(value.slice(5)) === Number(value.slice(0, 4)) + 1) {
+        years.add(value);
+        if (!reportingMonths.has(value)) reportingMonths.set(value, new Set());
+        if (/^\d{4}-(0[1-9]|1[0-2])$/.test(report.periodKey)) reportingMonths.get(value).add(report.periodKey);
+      }
     });
     farms.set(report.blockFarmId, { id: report.blockFarmId, name: report.blockFarmName || report.blockFarmId });
   });
-  return { cropYearCycles: [...years].sort().reverse(), blockFarms: [...farms.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  return { cropYearCycles: [...years].sort().reverse(), blockFarms: [...farms.values()].sort((a, b) => a.name.localeCompare(b.name)),
+    reportingMonths: Object.fromEntries([...reportingMonths].map(([year, periods]) => [year, [...periods].sort()])) };
 }
 
 async function compileCropYear(database, user, input, { preview = false, now = new Date().toISOString() } = {}) {
@@ -167,7 +186,8 @@ async function compileCropYear(database, user, input, { preview = false, now = n
     const prior = await transaction.get(ref);
     if (prior.exists) return { ...prior.data(), id, replayed: true };
     const compiledByUserId = String(user.employeeId || user.userId || '').trim();
-    const record = { ...summary, compiledAt: now, compiledByUserId, compiledByName: user.name || compiledByUserId, schemaVersion: scope.startDate ? 2 : 1 };
+    const record = { ...summary, compiledAt: now, compiledByUserId, compiledByName: user.name || compiledByUserId,
+      schemaVersion: scope.startMonth ? 3 : (scope.startDate ? 2 : 1) };
     if (Buffer.byteLength(JSON.stringify(record), 'utf8') > MAX_DOCUMENT_BYTES) throw fail('Compilation is too large. Select one Block Farm.', 413);
     transaction.create(ref, record);
     queueAuditEvent(transaction, database, { eventType: 'CROP_YEAR_AUDIT_COMPILED', actorUserId: compiledByUserId,
@@ -177,6 +197,32 @@ async function compileCropYear(database, user, input, { preview = false, now = n
   });
 }
 
+async function compilationCostBreakdown(database, user, query, compilationId) {
+  assertSra(user);
+  let reports;
+  let scope;
+  let expectedHash = query.contentHash;
+  if (compilationId) {
+    const saved = await database.collection(COLLECTIONS.CROP_YEAR_COMPILATIONS).doc(compilationId).get();
+    if (!saved.exists) throw fail('Crop Year compilation was not found.', 404);
+    const report = saved.data();
+    scope = selection(report);
+    expectedHash = report.contentHash;
+    const refs = report.sourceReports.map(source => database.collection(COLLECTIONS.AUDIT_REPORTS).doc(source.reportId));
+    const snapshots = typeof database.getAll === 'function' ? (refs.length ? await database.getAll(...refs) : []) : await Promise.all(refs.map(ref => ref.get()));
+    reports = snapshots.filter(snapshot => snapshot.exists).map(snapshot => ({ ...snapshot.data(), id: snapshot.id }));
+  } else {
+    scope = selection(query);
+    reports = await certifiedReports(database, scope.blockFarmId);
+  }
+  const operations = [];
+  const summary = buildCompilation(reports, scope, operations);
+  if (expectedHash && expectedHash !== summary.contentHash) throw fail(compilationId
+    ? 'The original certified sources for this compilation could not be verified.'
+    : 'The certified reports changed. Refresh the compilation preview and try again.', 409);
+  return costBreakdownPage(operations, query);
+}
+
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[character]));
 function compilationHtml(report) {
   const money = value => Number(value || 0).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -184,4 +230,4 @@ function compilationHtml(report) {
   return `<!doctype html><html><head><meta charset="utf-8"><title>Crop Year ${escape(report.cropYearCycle)}</title><style>@page{size:A4;margin:16mm}body{font:12px Arial,sans-serif;color:#172b20}h1{font-size:23px}h2{margin-top:24px;font-size:16px}p{line-height:1.6}table{width:100%;border-collapse:collapse;margin:12px 0}th,td{text-align:left;border:1px solid #ccd6cc;padding:7px;overflow-wrap:anywhere}thead{display:table-header-group}tr{break-inside:avoid}.muted{color:#526358}</style></head><body><h1>HUGPONG Crop Year Compilation</h1><h2>${escape(report.cropYearCycle)} · ${escape(report.blockFarmId || 'All Block Farms')}</h2><p>${report.startDate ? `Certified operations from ${escape(report.startDate)} through ${escape(report.endDate)} (inclusive).` : 'Certified monthly reports to date.'} This compilation does not declare that the crop year is complete.</p><p>${escape(report.sourceReportCount)} certified reports · ${escape(report.monthCount)} reporting months · ${escape(report.blockFarmCount)} Block Farms<br>${escape(report.operationCount)} unique operations · ${escape(report.fieldCount)} fields · ${escape(report.memberCount)} members<br>Unique audited area: ${escape(report.hectaresAudited)} ha · Total cost: PHP ${money(report.totalCost)}</p><h2>Monthly breakdown</h2>${table(['Month', 'Farms', 'Operations', 'Cost (PHP)'], report.monthlySummaries.map(row => [reportingMonthLabel(row.periodKey), row.blockFarmCount, row.operationCount, money(row.totalCost)]))}<h2>Block Farm breakdown</h2>${table(['Block Farm', 'Fields', 'Area (ha)', 'Operations', 'Cost (PHP)'], report.farmSummaries.map(row => [row.blockFarmName, row.fieldCount, row.hectaresAudited, row.operationCount, money(row.totalCost)]))}<h2>Certified source reports</h2>${table(['Report', 'Month', 'Certified at', 'Certified by'], report.sourceReports.map(row => [row.reportId, reportingMonthLabel(row.periodKey), row.certifiedAt, row.certifiedByUserId]))}<p class="muted">Compilation: ${escape(report.id)}<br>Compiled by ${escape(report.compiledByName)} (${escape(report.compiledByUserId)}) at ${escape(report.compiledAt)}<br>Area counts each field once using its latest included monthly snapshot. New monthly certifications require a new compilation; saved snapshots remain unchanged.</p></body></html>`;
 }
 
-module.exports = { selection, assertSra, buildCompilation, compilationOptions, compileCropYear, compilationHtml };
+module.exports = { selection, assertSra, buildCompilation, compilationOptions, compileCropYear, compilationHtml, compilationCostBreakdown };

@@ -30,6 +30,8 @@ const { normalizeOperationSchedule } = require('../domain/operationSchedule');
 const { normalizeCustomStages } = require('../domain/customStages');
 const { assertFieldFitsBlockFarm } = require('../domain/landArea');
 const { creationReceipt } = require('../services/creationReceipt');
+const { fieldEditStatus } = require('../services/fieldEditPolicy');
+const { queueFieldNotification } = require('../services/systemNotificationService');
 
 function withoutLegacySoilType(value = {}) {
   const { soilType: _removedSoilType, ...field } = value;
@@ -100,10 +102,14 @@ router.get('/', requireAuth, async (req, res) => {
         document.id,
         document.data().displayName || document.data().name || document.id
       ]));
-    const data = fields.map(field => ({
+    const cycleIds = role === ROLES.FARM_MANAGER ? [...new Set(fields.map(field => field.currentCycleId).filter(Boolean))] : [];
+    const cycleResults = cycleIds.length ? await db.getAll(...cycleIds.map(id => db.collection(COLLECTIONS.CROP_CYCLES).doc(id))) : [];
+    const cyclesById = new Map(cycleResults.map(snapshot => [snapshot.id, snapshot]));
+    const data = (await Promise.all(fields.map(async field => ({
       ...field,
-      memberName: field.memberUserId ? (memberNames.get(field.memberUserId) || field.memberUserId) : null
-    })).sort((left, right) => String(left.id).localeCompare(String(right.id)));
+      memberName: field.memberUserId ? (memberNames.get(field.memberUserId) || field.memberUserId) : null,
+      ...(role === ROLES.FARM_MANAGER ? { editStatus: await fieldEditStatus(db, field, cyclesById.get(field.currentCycleId)) } : {})
+    })))).sort((left, right) => String(left.id).localeCompare(String(right.id)));
     return res.json({ success: true, count: data.length, data });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
@@ -161,6 +167,7 @@ router.post('/', requireAuth, requireRole([ROLES.FARM_MANAGER]), async (req, res
       cropYearStart: annual.cropYearStart,
       cropYearEnd: annual.cropYearEnd,
       currentStageNumber: CROP_STAGE_MIN,
+      fieldEditLock: null,
       elapsedMonths: finiteNumber(req.body.elapsedMonths == null ? 0 : req.body.elapsedMonths, 'elapsedMonths', { min: 0, max: 36 }),
       batchNumber: integer(req.body.batchNumber == null ? 1 : req.body.batchNumber, 'batchNumber', { min: 1, max: 9999 }),
       status: 'ACTIVE',
@@ -201,7 +208,7 @@ router.post('/', requireAuth, requireRole([ROLES.FARM_MANAGER]), async (req, res
         details: `Created field ${fieldId} and its first Crop Year Cycle.`,
         createdAt: now
       });
-      const data = { field: { id: fieldId, ...field }, cycle: { id: cycleId, ...cycle } };
+      const data = { field: { id: fieldId, ...field, editStatus: { editable: true } }, cycle: { id: cycleId, ...cycle } };
       receipt?.write(transaction, data, now);
       return { replayed: false, data };
     });
@@ -243,11 +250,29 @@ router.patch('/:id', requireAuth, requireRole([ROLES.FARM_MANAGER]), async (req,
       const latestSnapshot = await transaction.get(scope.snapshot.ref);
       if (!latestSnapshot.exists) throw Object.assign(new Error('Field not found.'), { status: 404 });
       const latest = latestSnapshot.data();
+      const cycleRef = latest.currentCycleId ? db.collection(COLLECTIONS.CROP_CYCLES).doc(latest.currentCycleId) : null;
       const targetFarmRef = db.collection(COLLECTIONS.BLOCK_FARMS).doc(update.blockFarmId);
-      const [targetFarmSnapshot, targetFarmFieldsSnapshot] = await Promise.all([
+      const [targetFarmSnapshot, targetFarmFieldsSnapshot, sourceFarmSnapshot, cycleSnapshot] = await Promise.all([
         transaction.get(targetFarmRef),
-        transaction.get(db.collection(COLLECTIONS.FIELDS).where('blockFarmId', '==', update.blockFarmId))
+        transaction.get(db.collection(COLLECTIONS.FIELDS).where('blockFarmId', '==', update.blockFarmId)),
+        latest.blockFarmId === update.blockFarmId ? null : transaction.get(db.collection(COLLECTIONS.BLOCK_FARMS).doc(latest.blockFarmId)),
+        cycleRef ? transaction.get(cycleRef) : null
       ]);
+      if ((sourceFarmSnapshot || targetFarmSnapshot).data()?.managerUserId !== scope.userId
+        || targetFarmSnapshot.data()?.managerUserId !== scope.userId) {
+        throw Object.assign(new Error('Farm Managers may change fields only in their assigned block farm.'), { status: 403 });
+      }
+      const editStatus = await fieldEditStatus(db, { ...latest, id: scope.fieldId }, cycleSnapshot, ref => transaction.get(ref));
+      const alreadyApplied = latest.blockFarmId === update.blockFarmId
+        && latest.memberUserId === update.memberUserId
+        && latest.areaHa === update.areaHa;
+      if (alreadyApplied && !Object.prototype.hasOwnProperty.call(latest, 'soilType')) {
+        return { replayed: true, record: { ...withoutLegacySoilType(latest), editStatus } };
+      }
+      if (!editStatus.editable) {
+        throw Object.assign(new Error(editStatus.reason), { status: 409, data: { code: 'FIELD_EDIT_LOCKED', id: scope.fieldId, editStatus } });
+      }
+      assertBaseVersion(latest.updatedAt, { ...mutationContext, requireVersion: true }, scope.fieldId, { id: scope.fieldId, ...latest, editStatus });
       if (!targetFarmSnapshot.exists || String(targetFarmSnapshot.data().status || '').toUpperCase() !== 'ACTIVE') {
         throw new Error('blockFarmId must reference an ACTIVE block farm.');
       }
@@ -258,19 +283,16 @@ router.patch('/:id', requireAuth, requireRole([ROLES.FARM_MANAGER]), async (req,
         excludedFieldId: scope.fieldId,
         blockFarmId: update.blockFarmId
       });
-      const alreadyApplied = latest.blockFarmId === update.blockFarmId
-        && latest.memberUserId === update.memberUserId
-        && latest.areaHa === update.areaHa
-        && !Object.prototype.hasOwnProperty.call(latest, 'soilType');
-      if (alreadyApplied) return { replayed: true, record: withoutLegacySoilType(latest) };
-      assertBaseVersion(latest.updatedAt, { ...mutationContext, requireVersion: true }, scope.fieldId, { id: scope.fieldId, ...latest });
       transaction.update(scope.snapshot.ref, {
         ...update,
         ...(Object.prototype.hasOwnProperty.call(latest, 'soilType')
           ? { soilType: admin.firestore.FieldValue.delete() }
           : {})
       });
-      queueAuditEvent(transaction, db, {
+      if (cycleRef && (latest.blockFarmId !== update.blockFarmId || latest.memberUserId !== update.memberUserId)) {
+        transaction.update(cycleRef, { blockFarmId: update.blockFarmId, farmMemberId: update.memberUserId, updatedAt: update.updatedAt });
+      }
+      const audit = queueAuditEvent(transaction, db, {
         eventType: 'FIELD_UPDATED',
         actorUserId: req.session.user.employeeId || req.session.user.userId,
         entityType: 'FIELD',
@@ -279,7 +301,14 @@ router.patch('/:id', requireAuth, requireRole([ROLES.FARM_MANAGER]), async (req,
         details: `Updated field ${scope.fieldId}.`,
         createdAt: update.updatedAt
       });
-      return { replayed: false, record: { ...withoutLegacySoilType(latest), ...update } };
+      const notice = { fieldId: scope.fieldId, actorUserId: scope.userId, sourceEventId: audit.id, createdAt: update.updatedAt };
+      if (latest.memberUserId !== update.memberUserId) {
+        queueFieldNotification(transaction, db, { ...notice, recipientUserId: latest.memberUserId, change: 'unassigned' });
+        queueFieldNotification(transaction, db, { ...notice, recipientUserId: update.memberUserId, change: 'assigned' });
+      } else if (!alreadyApplied) {
+        queueFieldNotification(transaction, db, { ...notice, recipientUserId: latest.memberUserId, change: 'details' });
+      }
+      return { replayed: false, record: { ...withoutLegacySoilType(latest), ...update, editStatus } };
     });
     return res.json({ success: true, replayed: result.replayed, data: { id: scope.fieldId, ...result.record } });
   } catch (error) {
@@ -395,21 +424,25 @@ router.put('/:id/custom-stages', requireAuth, requireRole([ROLES.FARM_MANAGER]),
       const latestSnapshot = await transaction.get(ref);
       if (!latestSnapshot.exists) throw Object.assign(new Error('Field not found.'), { status: 404 });
       const latest = latestSnapshot.data();
+      const manager = await transaction.get(db.collection(COLLECTIONS.BLOCK_FARMS).doc(latest.blockFarmId));
+      const actorUserId = req.session.user.employeeId || req.session.user.userId;
+      if (manager.data()?.managerUserId !== actorUserId) throw Object.assign(new Error('The field is outside your assigned block farm.'), { status: 403 });
       if (JSON.stringify(latest.customStages || []) === JSON.stringify(customStages)) {
         return { replayed: true, updatedAt: latest.updatedAt };
       }
       assertBaseVersion(latest.updatedAt, { ...mutationContext, requireVersion: true }, fieldId, { id: fieldId, ...latest });
       const updatedAt = nowIso();
       transaction.update(ref, { customStages, updatedAt });
-      queueAuditEvent(transaction, db, {
+      const audit = queueAuditEvent(transaction, db, {
         eventType: 'FIELD_STAGES_UPDATED',
-        actorUserId: req.session.user.employeeId || req.session.user.userId,
+        actorUserId,
         entityType: 'FIELD',
         entityId: fieldId,
         blockFarmId: latest.blockFarmId,
         details: `Updated the stage plan for field ${fieldId}.`,
         createdAt: updatedAt
       });
+      queueFieldNotification(transaction, db, { fieldId, actorUserId, recipientUserId: latest.memberUserId, sourceEventId: audit.id, change: 'stagePlan', createdAt: updatedAt });
       return { replayed: false, updatedAt };
     });
     return res.json({ success: true, replayed: result.replayed, data: { id: fieldId, customStages, updatedAt: result.updatedAt } });

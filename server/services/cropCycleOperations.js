@@ -25,6 +25,7 @@ const { auditQuantityReadiness } = require('../domain/auditReportLayout');
 const { assertBaseVersion } = require('./mutationContext');
 const { createSystemId } = require('../domain/systemIds');
 const { queueAuditEvent } = require('./auditWriter');
+const { queueFieldNotification } = require('./systemNotificationService');
 const { assertOperationFitsField } = require('../domain/landArea');
 
 const MAX_ATOMIC_ROLLOVER_LOGS = 496;
@@ -49,6 +50,12 @@ function actor(user) {
     actorRole: canonicalRole(user?.role || user?.roleKey),
     actorName: String(user?.name || user?.displayName || '').trim()
   };
+}
+
+function notifyMember(writer, database, access, audit, change) {
+  if (access.actorRole !== ROLES.FARM_MANAGER) return;
+  queueFieldNotification(writer, database, { fieldId: access.fieldId, recipientUserId: access.field.memberUserId,
+    actorUserId: access.actorId, sourceEventId: audit.id, createdAt: audit.createdAt, change });
 }
 
 async function readAuthorizedField(transaction, database, fieldId, user, action, { readOnly = false } = {}) {
@@ -297,7 +304,8 @@ async function createOperationRecord(database, input, user, timestamp = nowIso()
       }
     }
 
-    transaction.update(activeCycle.cycleRef, { operationWriteRevision: Number(activeCycle.cycle.operationWriteRevision || 0) + 1 });
+    transaction.update(activeCycle.cycleRef, { operationWriteRevision: Number(activeCycle.cycle.operationWriteRevision || 0) + 1,
+      fieldEditLock: 'OPERATION_RECORDED' });
 
     if (variety && !existingCycleVariety) {
       transaction.update(activeCycle.cycleRef, { variety, updatedAt: timestamp });
@@ -307,7 +315,7 @@ async function createOperationRecord(database, input, user, timestamp = nowIso()
       transaction.update(access.fieldRef, { operationSchedule: scheduleCompletion.schedule, updatedAt: timestamp });
     }
     transaction.create(targetRef, payload);
-    queueAuditEvent(transaction, database, {
+    const audit = queueAuditEvent(transaction, database, {
       eventType: 'OPERATION_LOG_CREATED',
       actorUserId: access.actorId,
       entityType: 'OPERATION_LOG',
@@ -316,6 +324,7 @@ async function createOperationRecord(database, input, user, timestamp = nowIso()
       details: `Recorded operation ${logId} for field ${fieldId}.`,
       createdAt: timestamp
     });
+    notifyMember(transaction, database, access, audit, 'operation');
     return {
       replayed: false, id: logId, record: payload,
       cycleVersion: variety && !existingCycleVariety ? timestamp : activeCycle.cycle.updatedAt || 'UNVERSIONED'
@@ -456,6 +465,7 @@ async function amendOperationRecord(database, logId, changes, amendment, user, t
       outcome: 'SUCCESS',
       createdAt: timestamp
     });
+    notifyMember(transaction, database, access, { id: auditEventId, createdAt: timestamp }, 'correction');
     return { replayed: false, id: snapshot.id, record: payload };
   });
 }
@@ -497,9 +507,15 @@ async function archiveOperationRecords(database, logIds, user, timestamp = nowIs
     }
 
     const identity = actor(user);
+    const activeSnapshots = snapshots.filter(snapshot => snapshot.data().status === 'ACTIVE');
+    const changedFields = new Set(activeSnapshots.map(snapshot => snapshot.data().fieldId));
+    const affectedMembers = [...changedFields].map(fieldId => accessByField.get(fieldId))
+      .filter(access => access.actorRole === ROLES.FARM_MANAGER && access.field.memberUserId && access.field.memberUserId !== access.actorId);
+    if (activeSnapshots.length + affectedMembers.length > 499) {
+      throw serviceError('Archive fewer operations at a time so the member notifications can be saved with the changes.', 409);
+    }
     let archivedCount = 0;
-    for (const snapshot of snapshots) {
-      if (snapshot.data().status !== 'ACTIVE') continue;
+    for (const snapshot of activeSnapshots) {
       archivedCount += 1;
       transaction.update(snapshot.ref, {
         status: 'ARCHIVED',
@@ -509,8 +525,8 @@ async function archiveOperationRecords(database, logIds, user, timestamp = nowIs
       });
     }
     if (archivedCount > 0) {
-      const first = snapshots.find(snapshot => snapshot.data().status === 'ACTIVE');
-      queueAuditEvent(transaction, database, {
+      const first = activeSnapshots[0];
+      const audit = queueAuditEvent(transaction, database, {
         eventType: 'OPERATION_LOGS_ARCHIVED',
         actorUserId: identity.actorId,
         entityType: 'OPERATION_LOG',
@@ -519,6 +535,7 @@ async function archiveOperationRecords(database, logIds, user, timestamp = nowIs
         details: `Archived ${archivedCount} operation record${archivedCount === 1 ? '' : 's'}.`,
         createdAt: timestamp
       });
+      for (const access of affectedMembers) notifyMember(transaction, database, access, audit, 'archive');
     }
     return { archivedCount, archivedAt: timestamp };
   });
@@ -594,12 +611,14 @@ async function updateCycleStage(database, cycleId, input, user, timestamp = nowI
     }
     const update = {
       currentStageNumber: requestedStage,
+      ...(!cycle.fieldEditLock && Math.max(Number(cycle.currentStageNumber), requestedStage) > CROP_STAGE_MIN
+        ? { fieldEditLock: 'STAGE_ADVANCED' } : {}),
       elapsedMonths: requestedElapsed,
       completedAt,
       updatedAt: timestamp
     };
     transaction.update(cycleRef, update);
-    queueAuditEvent(transaction, database, {
+    const audit = queueAuditEvent(transaction, database, {
       eventType: 'CROP_STAGE_UPDATED',
       actorUserId: access.actorId,
       entityType: 'CROP_CYCLE',
@@ -608,6 +627,7 @@ async function updateCycleStage(database, cycleId, input, user, timestamp = nowI
       details: `Updated Crop Year Cycle ${cycleSnapshot.id} to stage ${requestedStage}.`,
       createdAt: timestamp
     });
+    notifyMember(transaction, database, access, audit, 'stage');
     return { id: cycleSnapshot.id, ...cycle, ...update };
   });
 }
@@ -841,6 +861,7 @@ async function rolloverFieldCycle(database, fieldId, input, user, timestamp = no
       cropYearStart: nextCropYear.cropYearStart,
       cropYearEnd: nextCropYear.cropYearEnd,
       currentStageNumber: CROP_STAGE_MIN,
+      fieldEditLock: null,
       elapsedMonths: 0,
       batchNumber: integer(input.batchNumber == null ? 1 : input.batchNumber, 'batchNumber', { min: 1, max: 9999 }),
       status: 'ACTIVE',
@@ -943,6 +964,7 @@ async function createInitialFieldCycle(database, fieldId, input, user, timestamp
       cropYearStart: annual.cropYearStart,
       cropYearEnd: annual.cropYearEnd,
       currentStageNumber: CROP_STAGE_MIN,
+      fieldEditLock: null,
       elapsedMonths: 0,
       batchNumber: integer(input.batchNumber == null ? 1 : input.batchNumber, 'batchNumber', { min: 1, max: 9999 }),
       status: 'ACTIVE',
@@ -1101,14 +1123,16 @@ async function archiveFieldWithOperations(database, fieldId, user, timestamp = n
         .where('fieldId', '==', normalizedFieldId)
         .where('status', '==', 'ACTIVE')
     );
-    const extraWrites = cycleSnapshot?.exists && cycleSnapshot.data().status === 'ACTIVE' ? 3 : 2;
+    const activeCycle = cycleSnapshot?.exists && cycleSnapshot.data().status === 'ACTIVE';
+    const notifiesMember = field.memberUserId && field.memberUserId !== identity.actorId;
+    const extraWrites = 2 + Number(Boolean(activeCycle)) + Number(Boolean(notifiesMember));
     if (logSnapshot.size + extraWrites > 500) {
       throw serviceError('Field archival exceeds the Firestore atomic write limit.', 409);
     }
 
     const archivedField = { ...field, status: 'ARCHIVED', archivedAt: timestamp, updatedAt: timestamp };
     transaction.update(fieldRef, { status: 'ARCHIVED', archivedAt: timestamp, updatedAt: timestamp });
-    if (cycleSnapshot?.exists && cycleSnapshot.data().status === 'ACTIVE') {
+    if (activeCycle) {
       transaction.update(cycleSnapshot.ref, {
         status: 'ARCHIVED',
         archivedAt: timestamp,
@@ -1124,7 +1148,7 @@ async function archiveFieldWithOperations(database, fieldId, user, timestamp = n
         updatedAt: timestamp
       });
     }
-    queueAuditEvent(transaction, database, {
+    const audit = queueAuditEvent(transaction, database, {
       eventType: 'FIELD_ARCHIVED',
       actorUserId: identity.actorId,
       entityType: 'FIELD',
@@ -1133,6 +1157,7 @@ async function archiveFieldWithOperations(database, fieldId, user, timestamp = n
       details: `Archived field ${fieldSnapshot.id} and ${logSnapshot.size} active operation record${logSnapshot.size === 1 ? '' : 's'}.`,
       createdAt: timestamp
     });
+    notifyMember(transaction, database, { ...identity, field, fieldId: fieldSnapshot.id }, audit, 'fieldArchived');
     return {
       replayed: false,
       field: { id: fieldSnapshot.id, ...archivedField },

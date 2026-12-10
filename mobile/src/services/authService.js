@@ -295,9 +295,10 @@ export async function refreshServerSession(token, { isCurrent = () => true, expe
 }
 
 export async function verifyPasswordWithServer(password, authorization = {}) {
+  const takeover = authorization.purpose === 'MANAGER_TAKEOVER';
   return authenticatedRequest('/auth/verify-password', {
     method: 'POST',
-    body: { password, ...authorization }
+    body: { password, ...authorization, ...(takeover ? { takeoverAttemptId: authorization.takeoverAttemptId || createClientRecordId('TAKEOVER') } : {}) }
   });
 }
 

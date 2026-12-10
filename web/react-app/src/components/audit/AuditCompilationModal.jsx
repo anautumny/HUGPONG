@@ -15,6 +15,7 @@ import Button from '../ui/Button';
 import QRCodeView from './QRCodeView';
 import { compileAuditReport, fetchAuditReadiness, fetchNextAuditPeriod, selectAuditDeliveryMethod, submitAuditReport, createAuditQrPayload } from '../../services/auditService';
 import AuditMemberReview from './AuditMemberReview';
+import AuditCostBreakdown, { monthlyBreakdownPath, monthlyCostExplanation } from './AuditCostBreakdown';
 import { AUDIT_STATUS, canonicalAuditStatus, auditReportsForFarmPeriod, reportedOperationIds } from '../../domain/auditWorkflow';
 import { formatPeriodDisplay } from '../../utils/formatters';
 
@@ -671,12 +672,14 @@ export default function AuditCompilationModal({
               </span>
             </div>
             <div className="p-2 rounded-xl bg-bg border border-border">
-              <span className="text-[10px] text-hug-muted block">Total Cost</span>
-              <span className="font-bold text-primary dark:text-primary-light">
+              <span className="text-[10px] text-danger block">Total production cost</span>
+              <span className="font-bold text-danger">
                 ₱{Number(compiledResult?.totalCost ?? totalExpenditure).toLocaleString()}
               </span>
             </div>
           </div>
+          <p className="text-xs text-hug-muted">{monthlyCostExplanation}</p>
+          <AuditCostBreakdown path={monthlyBreakdownPath(compiledResult)} />
           {compileError && <div className="w-full p-3 bg-danger-bg text-danger border border-danger/30 rounded-xl text-xs font-semibold">{compileError}</div>}
           {deliveryMessage && <div className="w-full p-3 bg-primary-bg text-primary border border-primary/30 rounded-xl text-xs font-semibold">{deliveryMessage}</div>}
         </div>

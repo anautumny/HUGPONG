@@ -3,7 +3,7 @@
 const router = require('express').Router();
 const { db } = require('../firebase-admin');
 const { COLLECTIONS } = require('../schema/firestoreSchema');
-const { selection, assertSra, compilationOptions, compileCropYear, compilationHtml } = require('../services/cropYearCompilationService');
+const { selection, assertSra, compilationOptions, compileCropYear, compilationHtml, compilationCostBreakdown } = require('../services/cropYearCompilationService');
 
 router.use((req, res, next) => {
   try {
@@ -18,7 +18,10 @@ router.get('/options', async (req, res) => {
   catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message }); }
 });
 router.get('/preview', async (req, res) => {
-  try { return res.json({ success: true, data: await compileCropYear(db, actor(req), req.query, { preview: true }) }); }
+  try {
+    if (req.query?.costBreakdown === '1') return res.json({ success: true, ...await compilationCostBreakdown(db, actor(req), req.query) });
+    return res.json({ success: true, data: await compileCropYear(db, actor(req), req.query, { preview: true }) });
+  }
   catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message }); }
 });
 router.get('/', async (req, res) => {
@@ -42,6 +45,10 @@ router.post('/', async (req, res) => {
     const data = await compileCropYear(db, actor(req), req.body);
     return res.status(data.replayed ? 200 : 201).json({ success: true, data });
   } catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message }); }
+});
+router.get('/:id/cost-breakdown', async (req, res) => {
+  try { return res.json({ success: true, ...await compilationCostBreakdown(db, actor(req), req.query, req.params.id) }); }
+  catch (error) { return res.status(error.status || 500).json({ success: false, error: error.message }); }
 });
 router.get('/:id/print', async (req, res) => {
   try {

@@ -1,5 +1,7 @@
 'use strict';
 
+const { costBreakdownPage } = require('../domain/auditCostBreakdown');
+
 const express = require('express');
 const { auditSnapshotBatch } = require('../domain/auditSnapshotBatch');
 const { auditReportLayout, reportingMonthLabel, auditQuantityReadiness } = require('../domain/auditReportLayout');
@@ -406,9 +408,13 @@ router.get('/:id', requireAuth, requireRole([ROLES.FARM_MANAGER, ROLES.SRA_ADMIN
       const farms = await assignedFarmsForManager(actorId);
       if (!farms.some(farm => farm.id === report.blockFarmId)) return res.status(403).json({ success: false, error: 'Audit report is outside your assigned Block Farm.' });
     }
+    if (req.query?.costBreakdown === '1') {
+      const entries = (report.operationSnapshots || []).map(operation => ({ operation, periodKey: report.periodKey }));
+      return res.json({ success: true, ...costBreakdownPage(entries, req.query) });
+    }
     return res.json({ success: true, data: report });
   } catch (error) {
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(error.status || 500).json({ success: false, error: error.message });
   }
 });
 

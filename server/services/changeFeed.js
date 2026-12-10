@@ -8,10 +8,10 @@ const { canonicalRequestPath } = require('../middleware/requestPermissions');
 // API remains the only source of application records and authorization.
 const RESOURCE_DEPENDENCIES = Object.freeze({
   users: ['users', 'fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'recovery-reviews', 'session', 'notifications'],
-  fields: ['fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'session'],
+  fields: ['fields', 'block-farms', 'crop-cycles', 'logs', 'audit-reports', 'session', 'notifications'],
   'block-farms': ['block-farms', 'fields', 'users', 'crop-cycles', 'logs', 'audit-reports', 'session'],
-  'crop-cycles': ['crop-cycles', 'fields', 'logs', 'audit-reports'],
-  logs: ['logs', 'fields', 'crop-cycles', 'audit-reports'],
+  'crop-cycles': ['crop-cycles', 'fields', 'logs', 'audit-reports', 'notifications'],
+  logs: ['logs', 'fields', 'crop-cycles', 'audit-reports', 'notifications'],
   'audit-reports': ['audit-reports', 'logs', 'crop-year-compilations'],
   'crop-year-compilations': ['crop-year-compilations'],
   'recovery-reviews': ['recovery-reviews', 'users', 'session'],
@@ -23,6 +23,7 @@ function changedResources(req) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return [];
   const path = canonicalRequestPath(req.originalUrl || req.url || '');
   if (path.startsWith('/auth/')) {
+    if (path === '/auth/verify-password' && req.body?.purpose === 'MANAGER_TAKEOVER') return ['notifications', 'audit-events'];
     // Token renewal, login, logout and verification checks must not create a
     // refresh -> token renewal -> refresh feedback loop on every device.
     if (!/^\/auth\/(?:register|verify-phone|change-phone\/verify|change-password|request-phone-verification(?:-review)?|password-recovery\/complete|password-recovery-review\/(?:request|complete))$/.test(path)) return [];

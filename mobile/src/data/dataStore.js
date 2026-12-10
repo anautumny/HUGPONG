@@ -525,6 +525,9 @@ export const saveFieldPlot = async (fieldData, isNew = false) => {
   const nowIso = new Date().toISOString();
   
   const currentF = existingIdx >= 0 ? fields[existingIdx] : {};
+  if (!isNew && !currentF.editStatus?.editable) {
+    return { success: false, error: 'FIELD_EDIT_LOCKED', message: currentF.editStatus?.reason || 'Field editing status is unavailable. Refresh the field and try again.' };
+  }
   const resolvedBlockFarmId = String(fieldData.blockFarmId || currentF.blockFarmId || '').trim().toUpperCase();
   const resolvedBlockFarm = blockFarms.find(farm => farm.id === resolvedBlockFarmId);
   if (!resolvedBlockFarmId || !resolvedBlockFarm) {
@@ -645,15 +648,6 @@ export const saveFieldPlot = async (fieldData, isNew = false) => {
     status: String(fieldData.status || currentF.status || 'ACTIVE').toUpperCase()
   };
 
-  if (existingIdx >= 0) {
-    fields[existingIdx] = { ...fields[existingIdx], ...formattedField };
-  } else {
-    fields.push(formattedField);
-  }
-
-  // Persist to offline AsyncStorage
-  await saveItem(STORAGE_KEYS.FIELDS, fields);
-
   const canonicalField = toFieldDocument(formattedField);
   const fieldMutationPayload = {
     id: formattedField.id,
@@ -664,24 +658,25 @@ export const saveFieldPlot = async (fieldData, isNew = false) => {
     const outcome = await commitExplicitMutation('field_upsert', fieldMutationPayload, {
       baseVersion: currentF.updatedAt || 'UNVERSIONED'
     });
-    if (outcome.response?.data?.cycle) {
-      const authoritativeCycle = fromCycleDocument(outcome.response.data.cycle.id, outcome.response.data.cycle);
-      const authoritativeCycleIndex = cropCycles.findIndex(cycle => cycle.id === authoritativeCycle.id);
-      if (authoritativeCycleIndex >= 0) cropCycles[authoritativeCycleIndex] = authoritativeCycle;
-      else cropCycles.push(authoritativeCycle);
-      formattedField.cropYear = authoritativeCycle.cropYear;
-      formattedField.currentCycleId = authoritativeCycle.id;
-      const authoritativeIndex = fields.findIndex(field => field.id === formattedField.id);
-      if (authoritativeIndex >= 0) fields[authoritativeIndex] = { ...fields[authoritativeIndex], ...formattedField };
-      await saveItem(STORAGE_KEYS.FIELDS, fields);
-    }
+    if (outcome.queued) return { success: true, queued: true };
+    const serverField = outcome.response?.data;
+    if (!serverField?.id) throw new Error('The server did not confirm the field change.');
+    const cycle = cropCycles.find(item => item.id === serverField.currentCycleId);
+    const authoritativeField = {
+      ...currentF,
+      ...fromFieldDocument(serverField.id, { ...serverField, memberName: resolvedMemberName }, cycle),
+      blockFarm: formattedField.blockFarm, memberContact: resolvedMemberContact, synced: true, lastSync: 'Just now'
+    };
+    const authoritativeIndex = fields.findIndex(field => field.id === serverField.id);
+    if (authoritativeIndex >= 0) fields[authoritativeIndex] = authoritativeField;
+    await saveItem(STORAGE_KEYS.FIELDS, fields);
+    notifyDataUpdate();
+    return { success: true, field: authoritativeField };
   } catch (e) {
     console.warn('[dataStore] A field mutation was rejected.');
     return { success: false, message: e.message || 'The field change was rejected by the server.' };
   }
 
-  notifyDataUpdate();
-  return { success: true, field: formattedField };
 };
 
 export const fieldsStore = fields;

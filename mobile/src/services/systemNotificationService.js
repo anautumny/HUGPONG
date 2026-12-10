@@ -10,6 +10,7 @@ const userIdOf = session => String(session?.employeeId || session?.id || '');
 const eligible = (event, session) => {
   const from = Date.parse(session?.notificationStartedAt || '');
   const created = Date.parse(event?.createdAt || '');
+  if (event?.type === 'field') return Number.isFinite(created) && Date.now() - created < 28 * 24 * 60 * 60 * 1000;
   return Number.isFinite(from) && Number.isFinite(created) && created >= from;
 };
 export const getSystemNotifications = session => userIdOf(session) && userIdOf(session) === inboxOwner
@@ -79,10 +80,10 @@ export function startSystemNotifications({ getSession, subscribe, subscribeToClo
       if (!current(id, version)) return;
       if (Notifications) try {
         if (Platform.OS === 'android') await Notifications.setNotificationChannelAsync('system-updates', {
-          name: 'Prices and account verification', importance: Notifications.AndroidImportance.HIGH,
+          name: 'HUGPONG updates', importance: Notifications.AndroidImportance.HIGH,
           // Omit sound to keep Android's default. This SDK validates any
           // channel sound string as a bundled custom audio filename.
-          description: 'Official prices and authorized account-verification updates.'
+          description: 'Field, official price, and account-verification updates.'
         });
         await requestApplicationNotificationPermission();
         const token = await getRecoveryPushToken();
@@ -134,7 +135,7 @@ export function startSystemNotifications({ getSession, subscribe, subscribeToClo
           try {
             await Notifications.scheduleNotificationAsync({ identifier: event.id,
               content: { title: event.title, body: event.body, sound: 'default',
-                data: { hugpongType: 'system-update', notificationId: event.id, recipientUserId: id, createdAt: event.createdAt, resources: event.resources } },
+                data: { hugpongType: 'system-update', notificationId: event.id, recipientUserId: id, createdAt: event.createdAt, resources: event.resources, type: event.type } },
               trigger: Platform.OS === 'android' ? { channelId: 'system-updates' } : null });
           } catch (error) { scheduled.delete(event.id); throw error; }
         }

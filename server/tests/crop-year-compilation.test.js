@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { COLLECTIONS, createAuditHash } = require('../schema/firestoreSchema');
-const { selection, buildCompilation, compileCropYear, compilationOptions, compilationHtml } = require('../services/cropYearCompilationService');
+const { selection, buildCompilation, compileCropYear, compilationOptions, compilationHtml, compilationCostBreakdown } = require('../services/cropYearCompilationService');
 const { allowedRolesForRequest } = require('../middleware/requestPermissions');
 
 const sra = { employeeId: '02000001', role: 'SRA_ADMIN', name: 'SRA Reviewer' };
@@ -66,6 +66,31 @@ test('compile uses certified source snapshots and crop year identity, including 
   assert.equal(result.sourceReportCount, 2); assert.equal(result.monthCount, 2);
   assert.deepEqual(result.periods, ['2026-09', '2027-02']);
   assert.equal(result.coverage, 'CERTIFIED_REPORTS_TO_DATE');
+});
+
+test('a one-month range uses the certified reporting month and reconciles the saved worker and material costs', async () => {
+  const original = report('AUD-SEP', { operations: [{ operationLogId: 'LOG-1', cropYearCycle: '2026-2027', operationName: 'Planting',
+    performedOn: '2026-08-31', baseCost: 100, totalCost: 4190, quantity: { value: 2, unit: 'ha' },
+    lineItems: [{ description: 'Materials', quantity: 3, unit: 'bag', unitCost: 30, subtotal: 90 }],
+    laborEntries: [{ workerCount: 4, days: 2, rate: 500, subtotal: 4000 }] }] });
+  const later = report('AUD-OCT', { period: '2026-10', operations: [{ operationLogId: 'LOG-2', cropYearCycle: '2026-2027', totalCost: 700 }] });
+  const db = database([original, later]);
+  const range = { ...scope, coverageMode: 'MONTH_RANGE', startMonth: '2026-09', endMonth: '2026-09' };
+  assert.throws(() => selection({ ...range, endMonth: '2026-08' }), /start month/);
+  const compilation = await compileCropYear(db, sra, range);
+  assert.equal(compilation.coverage, 'CERTIFIED_MONTH_RANGE');
+  assert.equal(compilation.totalCost, 4190);
+  assert.deepEqual(compilation.periods, ['2026-09']);
+  const extra = report('AUD-SEP-LATER', { operations: [{ operationLogId: 'LOG-3', cropYearCycle: '2026-2027', totalCost: 900 }] });
+  db.records.set(`${COLLECTIONS.AUDIT_REPORTS}/${extra.id}`, extra);
+  const saved = await compilationCostBreakdown(db, sra, {}, compilation.id);
+  assert.equal(saved.data.length, 1);
+  assert.equal(saved.data[0].components.reduce((sum, item) => sum + item.subtotal, 0), compilation.totalCost);
+  assert.deepEqual(saved.data[0].components.find(item => item.kind === 'labor'), {
+    kind: 'labor', description: 'Worker payment', workerCount: 4, days: 2, rate: 500, subtotal: 4000
+  });
+  assert.equal(compilationHtml(compilation).includes('Worker payment'), false);
+  await assert.rejects(compilationCostBreakdown(db, sra, { ...range, contentHash: compilation.contentHash }), /Refresh the compilation/);
 });
 
 test('all certified monthly incremental versions contribute, exact duplicates count once', () => {

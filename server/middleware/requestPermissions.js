@@ -48,7 +48,7 @@ const API_PERMISSION_POLICIES = Object.freeze([
   { methods: ['POST'], path: /^\/api\/audit-reports\/[^/]+\/(?:return|certify)$/, roles: [ROLES.SRA_ADMIN] },
   { methods: ['GET', 'POST'], path: /^\/api\/crop-year-compilations$/, roles: [ROLES.SRA_ADMIN] },
   { methods: ['GET'], path: /^\/api\/crop-year-compilations\/(?:options|preview)$/, roles: [ROLES.SRA_ADMIN] },
-  { methods: ['GET'], path: /^\/api\/crop-year-compilations\/[^/]+\/print$/, roles: [ROLES.SRA_ADMIN] },
+  { methods: ['GET'], path: /^\/api\/crop-year-compilations\/[^/]+\/(?:print|cost-breakdown)$/, roles: [ROLES.SRA_ADMIN] },
   { methods: ['GET'], path: /^\/api\/tickets(?:\/[^/]+)?$/, roles: ALL_ROLES },
   { methods: ['POST'], path: /^\/api\/tickets$/, roles: OPERATIONAL_READ_ROLES },
   { methods: ['POST'], path: /^\/api\/tickets\/[^/]+\/messages$/, roles: ALL_ROLES },

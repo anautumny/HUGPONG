@@ -991,12 +991,18 @@ router.post('/verify-password', requireAuth, passwordRateLimit, async (req, res)
     return res.status(403).json({ success: false, error: 'Only Farm Managers may authorize a field takeover.' });
   }
   let assignment;
+  const requestedAt = Date.now();
   try {
-    assignment = await assertManagerFieldAssignment(db, req.session.user.employeeId, req.body?.fieldId);
+    assignment = await assertManagerFieldAssignment(db, req.session.user.employeeId, req.body?.fieldId, {
+      issuedAt: requestedAt, attemptId: req.body?.takeoverAttemptId
+    });
   } catch (error) {
     return res.status(error.status || 400).json({ success: false, error: error.message });
   }
-  const issuedAt = Date.now();
+  const issuedAt = assignment.issuedAt ?? requestedAt;
+  if (issuedAt + TAKEOVER_GRANT_TTL_MS <= Date.now()) {
+    return res.status(409).json({ success: false, error: 'This takeover request has expired. Start Manager Takeover again.' });
+  }
   return res.json({
     success: true,
     verified: true,

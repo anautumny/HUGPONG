@@ -1,7 +1,12 @@
 import { authenticatedRequest } from './authService';
 import { exportPdfFile } from './pdfFileService';
 
-const query = ({ cropYearCycle, blockFarmId = '', cursor = '', startDate = '', endDate = '', coverageMode = '' }) => new URLSearchParams({ cropYearCycle, blockFarmId, ...(cursor ? { cursor } : {}), ...(coverageMode ? { coverageMode } : {}), ...(startDate ? { startDate } : {}), ...(endDate ? { endDate } : {}) }).toString();
+const query = ({ cropYearCycle, blockFarmId = '', cursor, startMonth, endMonth, coverageMode, costBreakdown, contentHash }) =>
+  new URLSearchParams(Object.entries({ cropYearCycle, blockFarmId, cursor, startMonth, endMonth, coverageMode, costBreakdown, contentHash })
+    .filter(([, value]) => value != null)).toString();
+export const cropYearBreakdownPath = (report, scope) => report.id
+  ? `/api/crop-year-compilations/${encodeURIComponent(report.id)}/cost-breakdown`
+  : `/api/crop-year-compilations/preview?${query({ ...scope, costBreakdown: '1', contentHash: report.contentHash })}`;
 export const fetchCropYearOptions = () => authenticatedRequest('/api/crop-year-compilations/options');
 export const previewCropYear = scope => authenticatedRequest(`/api/crop-year-compilations/preview?${query(scope)}`);
 export const fetchCropYearCompilations = scope => authenticatedRequest(`/api/crop-year-compilations?${query(scope)}`);

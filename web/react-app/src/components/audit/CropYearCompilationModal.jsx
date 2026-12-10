@@ -3,7 +3,8 @@ import { CalendarRange, Download, Printer } from 'lucide-react';
 import Modal from '../ui/Modal';
 import Button from '../ui/Button';
 import Select from '../ui/Select';
-import { fetchCropYearOptions, previewCropYear, fetchCropYearCompilations, compileCropYear, printCropYearCompilation } from '../../services/cropYearCompilationService';
+import { fetchCropYearOptions, previewCropYear, fetchCropYearCompilations, compileCropYear, printCropYearCompilation, cropYearBreakdownPath } from '../../services/cropYearCompilationService';
+import AuditCostBreakdown from './AuditCostBreakdown';
 import { formatPeriodDisplay } from '../../utils/formatters';
 import { subscribeToResourceInvalidation } from '../../services/apiClient';
 
@@ -14,10 +15,12 @@ export default function CropYearCompilationModal({ onClose }) {
   const [cropYearCycle, setYear] = useState('');
   const [blockFarmId, setFarm] = useState('');
   const [coverageMode, setCoverageMode] = useState('TO_DATE');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const rangeValid = coverageMode !== 'DATE_RANGE' || (/^\d{4}-\d{2}-\d{2}$/.test(startDate) && /^\d{4}-\d{2}-\d{2}$/.test(endDate) && startDate <= endDate);
-  const scope = { cropYearCycle, blockFarmId, coverageMode, ...(coverageMode === 'DATE_RANGE' ? { startDate, endDate } : {}) };
+  const [startMonth, setStartMonth] = useState('');
+  const [endMonth, setEndMonth] = useState('');
+  const months = (options?.reportingMonths?.[cropYearCycle] || []).map(month => ({ value: month, label: formatPeriodDisplay(month) }));
+  const rangeValid = coverageMode !== 'MONTH_RANGE' || (months.some(month => month.value === startMonth)
+    && months.some(month => month.value === endMonth) && startMonth <= endMonth);
+  const scope = { cropYearCycle, blockFarmId, coverageMode, ...(coverageMode === 'MONTH_RANGE' ? { startMonth, endMonth } : {}) };
   const [preview, setPreview] = useState(null);
   const [history, setHistory] = useState([]);
   const [current, setCurrent] = useState(null);
@@ -28,7 +31,7 @@ export default function CropYearCompilationModal({ onClose }) {
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   useEffect(() => subscribeToResourceInvalidation(['crop-year-compilations', 'audit-reports', 'fields'], () => setReload(value => value + 1)), []);
-  useEffect(() => { setCurrent(null); }, [cropYearCycle, blockFarmId, coverageMode, startDate, endDate]);
+  useEffect(() => { setCurrent(null); }, [cropYearCycle, blockFarmId, coverageMode, startMonth, endMonth]);
 
   useEffect(() => {
     let active = true;
@@ -53,7 +56,7 @@ export default function CropYearCompilationModal({ onClose }) {
       }).catch(reason => { if (active) setError(reason.message); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
-  }, [cropYearCycle, blockFarmId, coverageMode, startDate, endDate, reload]);
+  }, [cropYearCycle, blockFarmId, coverageMode, startMonth, endMonth, rangeValid, reload]);
 
   const save = async () => {
     setSaving(true); setError('');
@@ -87,6 +90,9 @@ export default function CropYearCompilationModal({ onClose }) {
     finally { setSaving(false); }
   };
   const report = current || preview;
+  const monthRangeLabel = report?.startMonth && (report.startMonth === report.endMonth ? formatPeriodDisplay(report.startMonth)
+    : `${formatPeriodDisplay(report.startMonth)}–${formatPeriodDisplay(report.endMonth)}`);
+  const costPeriod = monthRangeLabel || (report?.startDate ? 'Selected range' : 'Crop year');
   const loading = busy || optionsBusy;
 
   return <Modal isOpen onClose={onClose} title="Crop Year Compilations" subtitle="Combine certified monthly reports into a Crop Year overview." icon={CalendarRange} size="xl" isLoading={saving}>
@@ -94,33 +100,35 @@ export default function CropYearCompilationModal({ onClose }) {
       <p className="text-sm text-hug-muted">Monthly certification continues as usual. Only certified operations from the selected crop year are included. Each operation and field is counted once.</p>
       {error && <div role="alert" className="rounded-xl border border-danger/30 bg-danger-bg p-3 text-sm text-danger">{error}<button className="ml-3 underline" onClick={() => setReload(value => value + 1)} disabled={saving || loading}>Retry</button></div>}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="text-xs font-bold text-hug-text sm:col-span-2">Compilation coverage<Select value={coverageMode} onChange={event => setCoverageMode(event.target.value)} disabled={loading || saving} options={[{ value: 'TO_DATE', label: 'All certified operations to date' }, { value: 'DATE_RANGE', label: 'Selected date range (mid-cycle)' }]} /></label>
-        <label className="text-xs font-bold text-hug-text">Crop Year Cycle<Select value={cropYearCycle} onChange={event => setYear(event.target.value)} disabled={loading || saving} placeholder="Select crop year" options={(options?.cropYearCycles || []).map(year => ({ value: year, label: year }))} /></label>
+        <label className="text-xs font-bold text-hug-text sm:col-span-2">Compilation coverage<Select value={coverageMode} onChange={event => setCoverageMode(event.target.value)} disabled={loading || saving} options={[{ value: 'TO_DATE', label: 'Crop Year Cycle to date' }, { value: 'MONTH_RANGE', label: 'Month Range' }]} /></label>
+        <label className="text-xs font-bold text-hug-text">Crop Year Cycle<Select value={cropYearCycle} onChange={event => { setYear(event.target.value); setStartMonth(''); setEndMonth(''); }} disabled={loading || saving} placeholder="Select crop year" options={(options?.cropYearCycles || []).map(year => ({ value: year, label: year }))} /></label>
         <label className="text-xs font-bold text-hug-text">Block Farm<Select value={blockFarmId} onChange={event => setFarm(event.target.value)} disabled={loading || saving} options={[{ value: '', label: 'All Block Farms' }, ...(options?.blockFarms || []).map(farm => ({ value: farm.id, label: farm.name }))]} /></label>
       </div>
-      {coverageMode === 'DATE_RANGE' && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <label className="text-xs font-bold text-hug-text">Start date<input type="date" value={startDate} max={endDate || undefined} onChange={event => setStartDate(event.target.value)} disabled={saving} className="mt-2 block w-full rounded-xl border border-border bg-bg p-3" /></label>
-        <label className="text-xs font-bold text-hug-text">End date<input type="date" value={endDate} min={startDate || undefined} onChange={event => setEndDate(event.target.value)} disabled={saving} className="mt-2 block w-full rounded-xl border border-border bg-bg p-3" /></label>
-        <p className="text-xs text-hug-muted sm:col-span-2">Both dates are included. Only certified operations in this crop year are compiled; the crop cycle stays open.</p>
-        {!rangeValid && <p className="text-xs text-hug-muted sm:col-span-2">Choose a start date and an end date on or after it.</p>}
+      {coverageMode === 'MONTH_RANGE' && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <label className="text-xs font-bold text-hug-text">Start month<Select value={startMonth} onChange={event => setStartMonth(event.target.value)} disabled={saving} placeholder="Select start month" options={months} /></label>
+        <label className="text-xs font-bold text-hug-text">End month<Select value={endMonth} onChange={event => setEndMonth(event.target.value)} disabled={saving} placeholder="Select end month" options={months.filter(month => !startMonth || month.value >= startMonth)} /></label>
+        <p className="text-xs text-hug-muted sm:col-span-2">Both reporting months are included. Choose the same month twice for a one-month compilation.</p>
       </div>}
       {loading ? <p role="status" className="text-sm text-hug-muted">Loading certified reports…</p> : !cropYearCycle && options ? <p className="rounded-xl bg-surface-subtle p-5 text-sm text-hug-muted">No certified monthly reports with Crop Year data are available yet.</p> : report && <>
         <div className="rounded-xl border border-border bg-surface-subtle p-4">
           <p className="text-xs font-bold uppercase text-primary">{current ? 'Saved compilation' : 'Current preview'} · {report.cropYearCycle}</p>
-          <p className="mt-2 text-xs font-semibold text-hug-text">{report.startDate ? `${report.startDate} through ${report.endDate} (inclusive)` : 'All certified operations to date'}</p>
+          <p className="mt-2 text-xs font-semibold text-hug-text">{monthRangeLabel || (report.startDate ? `${report.startDate} through ${report.endDate} (inclusive)` : 'All certified operations to date')}</p>
           <p className="mt-2 text-sm font-bold text-hug-text">{report.sourceReportCount} certified reports · {report.monthCount} reporting months · {report.blockFarmCount} Block Farms</p>
           <p className="mt-1 text-sm text-hug-text">{report.operationCount} operations · {report.fieldCount} fields · {report.memberCount} members · {report.hectaresAudited} ha</p>
-          <p className="mt-2 text-xl font-black text-hug-text">{money(report.totalCost)}</p>
+          <p className="mt-2 text-sm font-bold text-danger">Total production cost</p>
+          <p className="text-xl font-black text-danger">{money(report.totalCost)}</p>
+          <p className="text-xs text-hug-muted">{costPeriod} total{report.startDate ? '' : ' to date'} for recorded labor, materials, and other operation expenses included in this report.</p>
           <p className="mt-2 text-xs text-hug-muted">Certified reports to date. This does not declare that the crop year is complete. Area uses each field’s latest included monthly snapshot.</p>
           {current && <p className="mt-2 break-all text-xs text-hug-muted">{current.id} · Compiled {new Date(current.compiledAt).toLocaleString()} by {current.compiledByName}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button onClick={save} disabled={saving || loading || !rangeValid || !preview?.operationCount}>{saving ? 'Please wait…' : coverageMode === 'DATE_RANGE' ? 'Compile Selected Dates' : 'Compile Crop Year'}</Button>
+          <Button onClick={save} disabled={saving || loading || !rangeValid || !preview?.operationCount}>{saving ? 'Please wait…' : coverageMode === 'MONTH_RANGE' ? 'Compile Selected Months' : 'Compile Crop Year'}</Button>
           <Button variant="secondary" onClick={() => setReload(value => value + 1)} disabled={saving || loading}>Refresh certified reports</Button>
           {current && <Button variant="secondary" onClick={downloadPdf} disabled={saving} icon={Download}>Download PDF</Button>}
           {current && <Button variant="secondary" onClick={print} disabled={saving} icon={Printer}>Print</Button>}
         </div>
         {!report.operationCount && <p className="text-sm text-hug-muted">No certified monthly operations match this selection.</p>}
+        {!!report.operationCount && <AuditCostBreakdown path={cropYearBreakdownPath(report, scope)} />}
         {!!report.monthlySummaries.length && <div className="overflow-x-auto rounded-xl border border-border"><table className="w-full text-left text-sm"><caption className="p-3 text-left font-bold text-hug-text">Included monthly totals</caption><thead className="bg-surface-subtle text-xs text-hug-muted"><tr><th className="p-3">Month</th><th className="p-3">Farms</th><th className="p-3">Operations</th><th className="p-3">Cost</th></tr></thead><tbody>{report.monthlySummaries.map(month => <tr key={month.periodKey} className="border-t border-border"><td className="p-3 font-semibold">{formatPeriodDisplay(month.periodKey)}</td><td className="p-3">{month.blockFarmCount}</td><td className="p-3">{month.operationCount}</td><td className="p-3">{money(month.totalCost)}</td></tr>)}</tbody></table></div>}
         {!!report.farmSummaries.length && <div className="space-y-2"><h3 className="font-bold text-hug-text">Block Farm totals</h3>{report.farmSummaries.map(farm => <div key={farm.blockFarmId} className="flex flex-wrap justify-between gap-2 rounded-xl border border-border p-3 text-sm"><span>{farm.blockFarmName} · {farm.fieldCount} fields · {farm.hectaresAudited} ha</span><strong>{money(farm.totalCost)}</strong></div>)}</div>}
         {current && <details className="rounded-xl border border-border p-3 text-xs"><summary className="cursor-pointer font-bold">Certified source reports ({current.sourceReportCount})</summary>{current.sourceReports.map(source => <p key={source.reportId} className="mt-2 break-all">{source.reportId} · {formatPeriodDisplay(source.periodKey)} · Certified by {source.certifiedByUserId}</p>)}</details>}
